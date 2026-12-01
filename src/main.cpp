@@ -1639,6 +1639,12 @@ uint32_t g_row_anchor_ms = 0;   // millis() the engine entered the ACTIVE ROW's
                                 // after_state (0 = not yet) — the due clock for
                                 // after_state rows (replaces S112's
                                 // g_look_press_ms/g_speech_start_ms/g_think_start_ms)
+// Which row the anchor belongs to: an after_state row is only due on an anchor
+// stamped while IT was the active row (of this session). Without this, a row
+// whose anchor state was never entered inherited the previous row's stale
+// g_row_anchor_ms and could fire at once, from the wrong state.
+uint32_t g_row_anchor_step    = UINT32_MAX;
+uint32_t g_row_anchor_session = 0;
 
 // External event queue — the WiFi hook. Any task may post an event string
 // (the avatar.json vocabulary: "play:gun", "look_left.pressed", "speech.end",
@@ -1732,14 +1738,28 @@ static void setClipByName(const char *rfav) {
 // it immediately (g_clip_switch_pending).
 static void enterClipForState(uint8_t s) {
   const av::AvatarDef *avd = av::active();
+  const uint32_t now = millis();
+  // A looping state re-armed at its own clip end (the clip-end loop branch)
+  // is a REPLAY, not a new entry: keep g_fsm_enter_ms and the row anchor so
+  // dwells count time IN the state. Re-stamping them on every replay meant a
+  // looping anchor shorter than its row's dwell could never fire (Elena's
+  // thinking clip is 9.86 s vs think.end dwell_ms 10000), and an idle loop
+  // shorter than an idle row's dwell would stall the script.
+  const bool replay = (s == g_fsm_state) && avd->states[s].loop;
   g_fsm_state = s;
-  g_fsm_enter_ms = millis();
+  if (!replay) g_fsm_enter_ms = now;
   // S122: stamp the ACTIVE ROW's anchor entry — the due clock for its
   // after_state dwell (the press tick for the gaze release rows; the entry
   // into speaking/thinking for the .end rows).
   if (g_dir_step < avd->nRows) {
     const av::Row &ar = avd->rows[g_dir_step];
-    if (ar.after != av::kNoState && ar.after == (int8_t)s) g_row_anchor_ms = millis();
+    const bool anchored = g_row_anchor_ms != 0 && g_row_anchor_step == g_dir_step &&
+                          g_row_anchor_session == g_dir_session;
+    if (ar.after != av::kNoState && ar.after == (int8_t)s && !(replay && anchored)) {
+      g_row_anchor_ms = now;
+      g_row_anchor_step = g_dir_step;
+      g_row_anchor_session = g_dir_session;
+    }
   }
   setClipByName(avd->states[s].clip);
   if (rf_file) { rf_file.close(); rf_file = File(); }
@@ -1784,7 +1804,9 @@ static uint8_t dirTick() {
     // due `dwell_ms` after ENTERING the row's anchor — the release rows fire
     // once the press->release span elapses (S121's lookReleaseDueNow()
     // semantics), from whichever chain state accepts them
-    due = g_row_anchor_ms != 0 && (int32_t)(now - g_row_anchor_ms) >= (int32_t)r.dwell_ms;
+    due = g_row_anchor_ms != 0 && g_row_anchor_step == g_dir_step &&
+          g_row_anchor_session == g_dir_session &&
+          (int32_t)(now - g_row_anchor_ms) >= (int32_t)r.dwell_ms;
   } else {
     // no after_state — min dwell in IDLE (the early interrupt)
     due = g_fsm_state == avd->idle && (int32_t)(now - g_fsm_enter_ms) >= (int32_t)r.dwell_ms;
@@ -2126,8 +2148,9 @@ static void playerTask(void *) {
           // non-looping state has a path back to idle) — loop to avoid wedging.
           printf("fsm: BUG — no transition on %s in %s; looping clip\n",
                  f ? f : "?", avd->states[cur].clip);
-          i = 0;
-          continue;
+          // Re-arm (gen bump), like the loop branch: the old in-place rewind
+          // (`i = 0; continue`) hit the stale-slot freeze described there.
+          enterClipForState(cur);
         }
       }
       // state changed (or session restart) — the new clip opens via rescan
