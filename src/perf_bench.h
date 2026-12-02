@@ -17,7 +17,10 @@
 // frames: ft (frame work: gate+sd+dec+iv+composite+c2m), sdw (player slot
 // wait / inline read), dec (HW JPEG), iv (M2C invalidates), c (composite +
 // per-batch C2M), c2m (trailing C2M), pres (UI bar + present), sdB (SD bytes
-// per frame), rd (prefetch SD read time per frame, batch-amortized).
+// per frame), rd (prefetch SD read time per frame, batch-amortized),
+// ftd (ft of DECODED frames only), rows (decoded band rows), rr (rows restored
+// from bg). rev4 REPEAT/blank frames count in ft and rep= but not in the
+// per-stage metrics.
 // ============================================================================
 #pragma once
 
@@ -35,11 +38,19 @@
 #ifndef RFAV_BENCH_PASSES
 #define RFAV_BENCH_PASSES 3
 #endif
+// Full runs per avatar. After the last one the bench points config.json at the
+// next avatar (sorted by name) and reboots; after the last avatar it restores
+// the first one and the normal show resumes. 0 = stay on this avatar forever.
+#ifndef RFAV_BENCH_RUNS
+#define RFAV_BENCH_RUNS 3
+#endif
 
 namespace bench {
 
 struct Frame {
   uint32_t ft_us, sdw_us, dec_us, iv_us, c_us, c2m_us, pres_us, sd_bytes;
+  uint16_t rows, rr; // rev4: band rows decoded, rows restored from bg (rev3: 1280 / 0)
+  uint8_t kind;    // 0 decoded, 1 REPEAT (present only), 2 blank (restore only)
   bool ok;         // makeFrame succeeded (stage fields valid)
   bool presented;  // presented on the grid (false + ok = overrun drop)
 };

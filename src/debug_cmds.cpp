@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include <SD_MMC.h>
 #include <esp_system.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "avatar.h"
@@ -54,16 +55,20 @@ void cmdAvatars() {
          av::fromSd() ? "" : "(built-in)", n ? list : "(none)");
 }
 
-// Write /avatars/config.json = {"version":"1.0.0","active":<name>[,"bg":<bg>]}
-// via a temp file, so a failed write never leaves a truncated config behind.
-bool writeConfig(const char *name) {
-  char json[160];
+// Write /avatars/config.json = {"version":"1.0.0","active":<name>[,"bg":<bg>]
+// [,"format":<fmt>]} via a temp file, so a failed write never leaves a
+// truncated config behind. fmt nullptr = keep the current one.
+bool writeConfig(const char *name, const char *fmt = nullptr) {
+  char json[200];
   const char *bg = av::configBg();
-  const int len = (bg && bg[0])
-      ? snprintf(json, sizeof(json),
-                 "{\"version\":\"1.0.0\",\"active\":\"%s\",\"bg\":\"%s\"}\n", name, bg)
-      : snprintf(json, sizeof(json),
-                 "{\"version\":\"1.0.0\",\"active\":\"%s\"}\n", name);
+  if (!fmt) fmt = av::configFormat();
+  char extra[96] = {0};
+  int x = 0;
+  if (bg && bg[0]) x += snprintf(extra + x, sizeof(extra) - x, ",\"bg\":\"%s\"", bg);
+  if (fmt && fmt[0] && strcmp(fmt, "auto") != 0)
+    x += snprintf(extra + x, sizeof(extra) - x, ",\"format\":\"%s\"", fmt);
+  const int len = snprintf(json, sizeof(json),
+                           "{\"version\":\"1.0.0\",\"active\":\"%s\"%s}\n", name, extra);
   if (len <= 0 || (size_t)len >= sizeof(json)) return false;
   File t = SD_MMC.open(kConfigTmp, "w");
   if (!t) return false;
@@ -73,6 +78,34 @@ bool writeConfig(const char *name) {
   if (SD_MMC.exists(kConfig) && !SD_MMC.remove(kConfig)) { SD_MMC.remove(kConfigTmp); return false; }
   return SD_MMC.rename(kConfigTmp, kConfig);
 }
+
+}  // namespace
+
+int dbg_list_avatars(char names[][24], int max) {
+  if (SD_MMC.totalBytes() == 0) return 0;
+  File dir = SD_MMC.open("/avatars");
+  if (!dir || !dir.isDirectory()) return 0;
+  int n = 0;
+  for (File e = dir.openNextFile(); e && n < max; e = dir.openNextFile()) {
+    if (e.isDirectory()) {
+      const char *name = strrchr(e.name(), '/');
+      name = name ? name + 1 : e.name();
+      char path[64];
+      snprintf(path, sizeof(path), "/avatars/%s/avatar.json", name);
+      if (strlen(name) < 24 && SD_MMC.exists(path)) snprintf(names[n++], 24, "%s", name);
+    }
+    e.close();
+  }
+  dir.close();
+  qsort(names, (size_t)n, 24, [](const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+  });
+  return n;
+}
+
+bool dbg_set_active(const char *name) { return writeConfig(name); }
+
+namespace {
 
 void rebootSoon(const char *why) {
   printf("%s — rebooting\n", why);
@@ -106,9 +139,23 @@ void cmdAvatar(const char *args) {
   else printf("AVATAR %s takes effect on the next boot\n", name);
 }
 
+// FORMAT auto|rfv4|rfav — which clip format to play (config.json "format").
+void cmdFormat(const char *args) {
+  while (*args == ' ') args++;
+  if (strcmp(args, "auto") && strcmp(args, "rfv4") && strcmp(args, "rfav")) {
+    printf("FORMAT_ERR use: FORMAT auto|rfv4|rfav (now %s)\n", av::configFormat());
+    return;
+  }
+  if (!sdReady()) { printf("FORMAT_ERR sd_not_ready\n"); return; }
+  if (!writeConfig(av::activeName(), args)) { printf("FORMAT_ERR config_write_failed\n"); return; }
+  printf("FORMAT_OK %s (was %s)\n", args, av::configFormat());
+  rebootSoon("FORMAT");
+}
+
 }  // namespace
 
 bool dbg_command(const char *line) {
+  if (strncmp(line, "FORMAT", 6) == 0 && (line[6] == ' ' || !line[6])) { cmdFormat(line + 6); return true; }
   if (strcmp(line, "AVATARS") == 0) { cmdAvatars(); return true; }
   if (strncmp(line, "AVATAR ", 7) == 0) { cmdAvatar(line + 7); return true; }
   if (strcmp(line, "REBOOT") == 0) { printf("REBOOT_OK\n"); rebootSoon("REBOOT"); return true; }

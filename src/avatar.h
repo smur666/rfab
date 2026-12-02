@@ -75,6 +75,7 @@ const AvatarDef *active();      // never null (built-in fallback guaranteed)
 const char      *activeName();  // active()->name
 bool             fromSd();      // true = an SD avatar.json is active
 const char       *configBg();   // S132: config.json "bg" override ("" = none)
+const char       *configFormat(); // config.json "format": "auto" (default), "rfv4", "rfav"
 
 // S132: config.json "active" first, then the candidate list; first VALID one
 // wins and becomes active. SD absent / all invalid -> built-in Elena.

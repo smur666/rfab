@@ -44,6 +44,7 @@ bool s_from_sd = false;
 bool s_from_config = false;  // S132: the active pick came from config.json
 char s_cfg_active[32] = {};  // S132: config.json "active" ("" = not set)
 char s_cfg_bg[48] = {};      // S132: config.json "bg" override ("" = not set)
+char s_cfg_fmt[8] = "auto";  // config.json "format": auto | rfv4 | rfav
 
 // Fallback priority order (pre-S132 behavior; also the no-config default).
 const char *const kCandidates[] = {"elena", "neko_voss"};
@@ -368,6 +369,17 @@ void checkClipCoverage(const AvatarDef *d) {
              probe.width, probe.height, cp, d->states[s].name);
     }
     cf.close();
+    // RFAV-4 twin (played instead of the .rfav unless config format=rfav)
+    snprintf(cp, sizeof(cp), "/avatars/%s/rfv4/%s.rfv4", d->name, d->states[s].clip);
+    File vf = SD_MMC.open(cp);
+    if (!vf) continue;
+    if (!probe.open(vf))
+      printf("avatar: rfv4 BAD — %s (state '%s'): %s\n", cp, d->states[s].name, probe.err);
+    else
+      printf("avatar: rfv4 ok — %s: %u frames, max band %u rows, %lu repeat, %lu blank\n",
+             cp, probe.frame_count, probe.max_rows, (unsigned long)probe.n_repeat,
+             (unsigned long)probe.n_blank);
+    vf.close();
   }
 }
 
@@ -379,6 +391,7 @@ const AvatarDef *active() { return s_active; }
 const char *activeName()   { return s_active->name; }
 bool fromSd()              { return s_from_sd; }
 const char *configBg()     { return s_cfg_bg; }  // S132: "" = no override
+const char *configFormat() { return s_cfg_fmt; }
 
 // S132: load one model's /avatars/<name>/avatar.json. On success: set
 // s_active (the shared s_sd home), print, check clip coverage, return true.
@@ -465,6 +478,9 @@ bool readConfig() {
   if (bg && bg[0] && strlen(bg) < sizeof(s_cfg_bg) && !strchr(bg, '/') &&
       !strchr(bg, '\\') && bg[0] != '.')
     snprintf(s_cfg_bg, sizeof(s_cfg_bg), "%s", bg);
+  const char *fmt = doc["format"].as<const char *>();
+  if (fmt && (!strcmp(fmt, "auto") || !strcmp(fmt, "rfv4") || !strcmp(fmt, "rfav")))
+    snprintf(s_cfg_fmt, sizeof(s_cfg_fmt), "%s", fmt);
   return true;
 }
 

@@ -38,6 +38,7 @@
 #include <string.h>
 
 #include "audio_opus.h"
+#include "perf_bench.h"  // RFAV_TELEMETRY: the 1 Hz au: line
 #include "avatar.h"   // S122: per-model audio paths (/avatars/<model>/34k_opus/)
 #include "task_util.h" // S169: PSRAM task stacks
 
@@ -277,7 +278,7 @@ static void feedTask(void *) {
       if (i2s_channel_write(s_tx, buf, sizeof(buf), &w, 100) != ESP_OK)
         s_glitches++;
     }
-    if (millis() - last_tel >= 1000) {
+    if (RFAV_TELEMETRY && millis() - last_tel >= 1000) {
       last_tel = millis();
       printf("au: ring=%d/%d und=%lu glitch=%lu pkt=%lu c2me=%lu\n",
              ringFrames(), kRingFrames, (unsigned long)s_underruns,

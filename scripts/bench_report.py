@@ -23,9 +23,9 @@ import statistics
 import sys
 from collections import defaultdict
 
-METRICS = ["ft", "sdw", "dec", "iv", "c", "c2m", "pres", "sdB", "rd"]
+METRICS = ["ft", "sdw", "dec", "iv", "c", "c2m", "pres", "sdB", "rd", "ftd", "rows", "rr"]
 STATS = ["p50", "p95", "max", "mean"]
-COUNTS = ["frames", "pres", "drop", "miss", "ce"]
+COUNTS = ["frames", "pres", "drop", "miss", "ce", "rep"]
 LINE = re.compile(r"BENCH run=(\d+) avatar=(\S+) state=(\S+) clip=(\S+) fmt=(\S+) passes=(\d+) (.*)")
 
 
@@ -68,6 +68,12 @@ def summarise(rows):
             "runs": len(rs), "fmt": rs[0]["fmt"], "clip": rs[0]["clip"],
             "ft50": med("ft_p50"), "ft95": med("ft_p95"), "ftmax": max(r.get("ft_max", 0) for r in rs),
             "ft95_spread": max(p95s) - min(p95s),
+            # decoded-frame FT (rev4 REPEAT frames excluded); rev3 logs have no ftd = ft
+            "ftd50": med("ftd_p50") if "ftd_p50" in rs[0] else med("ft_p50"),
+            "ftd95": med("ftd_p95") if "ftd_p95" in rs[0] else med("ft_p95"),
+            "rows": med("rows_mean") if "rows_mean" in rs[0] else 1280,
+            "rr": med("rr_mean") if "rr_mean" in rs[0] else 0,
+            "rep": sum(r.get("rep", 0) for r in rs),
             "dec50": med("dec_p50"), "iv50": med("iv_p50"), "c50": med("c_p50"),
             "c2m50": med("c2m_p50"), "pres50": med("pres_p50"),
             "sdB": med("sdB_mean"), "rd50": med("rd_p50"), "rd95": med("rd_p95"),
@@ -99,16 +105,19 @@ def pct(a, b):
 
 def print_compare(a, b, la, lb):
     print(f"\n## {la} → {lb}\n")
-    print("| avatar | state | ft p50 | ft p95 | Δ p95 | noise (max spread) | dec | iv | c | c2m | SD KB/fr | rd p50 |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("| avatar | state | ft p50 | ft p95 | Δ p95 | noise (max spread) | decoded-frame ft p50/p95 | band rows | dec | iv | c | c2m | SD KB/fr | rd p50 | drop/miss |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for key in sorted(set(a) & set(b)):
         x, y = a[key], b[key]
         noise = max(x["ft95_spread"], y["ft95_spread"])
         flag = "" if abs(y["ft95"] - x["ft95"]) > noise else " (within noise)"
         print(f"| {key[0]} | {key[1]} | {ms(x['ft50'])}→{ms(y['ft50'])} | {ms(x['ft95'])}→{ms(y['ft95'])} "
-              f"| {pct(x['ft95'], y['ft95'])}{flag} | {ms(noise)} | {pct(x['dec50'], y['dec50'])} "
+              f"| {pct(x['ft95'], y['ft95'])}{flag} | {ms(noise)} "
+              f"| {ms(x['ftd50'])}/{ms(x['ftd95'])}→{ms(y['ftd50'])}/{ms(y['ftd95'])} | {y['rows']:.0f} "
+              f"| {pct(x['dec50'], y['dec50'])} "
               f"| {pct(x['iv50'], y['iv50'])} | {pct(x['c50'], y['c50'])} | {pct(x['c2m50'], y['c2m50'])} "
-              f"| {x['sdB'] / 1024:.0f}→{y['sdB'] / 1024:.0f} | {pct(x['rd50'], y['rd50'])} |")
+              f"| {x['sdB'] / 1024:.0f}→{y['sdB'] / 1024:.0f} | {pct(x['rd50'], y['rd50'])} "
+              f"| {x['drop']}/{x['miss']}→{y['drop']}/{y['miss']} |")
     only = sorted(set(a) ^ set(b))
     if only:
         print(f"\n(not in both logs: {', '.join(f'{k[0]}/{k[1]}' for k in only)})")

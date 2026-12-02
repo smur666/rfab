@@ -19,3 +19,9 @@
 
 // Returns true if `line` was a debug command (handled + replied to).
 bool dbg_command(const char *line);
+
+// Shared with the benchmark (bench.cpp) — it walks every avatar unattended.
+// Avatars on the SD (dirs with an avatar.json), sorted by name; returns count.
+int dbg_list_avatars(char names[][24], int max);
+// Point /avatars/config.json at `name` (keeps any "bg" override). No reboot.
+bool dbg_set_active(const char *name);
