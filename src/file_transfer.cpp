@@ -9,6 +9,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
+#include "debug_cmds.h"  // AVATARS / AVATAR <name> / REBOOT
 #include <string.h>
 
 #include "wifi_sd.h"  // S135 (S134 plan): SET_WIFI -> P4 NVS credential store
@@ -218,6 +219,7 @@ void ftRxTask(void *) {
     }
     s_line[len] = '\0';
     if (len == 0) continue;
+    if (dbg_command(s_line)) continue;  // debug_cmds.h: avatar switch, reboot
     if (strncmp(s_line, "UPLOAD ", 7) == 0) {
       handleUpload(s_line);
     } else if (strncmp(s_line, "SET_WIFI ", 9) == 0) {  // S135 (S134 plan)

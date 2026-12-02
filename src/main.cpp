@@ -54,6 +54,7 @@ extern "C" esp_err_t esp_cache_get_alignment(uint32_t heap_caps, size_t *out_ali
 #include "rfav3.h"
 #include "audio_opus.h"
 #include "avatar.h"   // S122: data-file FSM (avatar.json v1.0.0)
+#include "perf_bench.h"  // RFAV_TELEMETRY (1 Hz line) / RFAV_BENCH (benchmark mode, compiled out by default)
 #include "file_transfer.h"  // S133: Windows -> SD upload (serial; rx task on core 1)
 #include "wifi_sd.h"        // S133: WiFi via on-board ESP32-C6 (esp_hosted SDIO)
 #include "task_util.h"      // S169: PSRAM task stacks (frees internal SRAM for DMA)
@@ -302,6 +303,9 @@ uint32_t g_last_sd_us = 0, g_last_dec_us = 0, g_last_ft_us = 0;
 // iv = fb M2C invalidate, c = composite, c2m = trailing fb C2M. The S87/S88
 // 'tp' transpose stage is gone (portrait-native: no transpose).
 uint32_t g_last_iv_us = 0, g_last_c_us = 0, g_last_c2m_us = 0;
+#if RFAV_BENCH
+uint32_t g_last_sd_bytes = 0;  // bench: SD bytes of the last decoded frame (mask + JPEG)
+#endif
 uint64_t g_ft_sum_us = 0;   // cumulative frame-work time -> avg FT (headroom)
 uint32_t g_win_start = 0, g_win_frames = 0, g_win_fps = 0;
 bool     g_sd_ok = false;
@@ -683,7 +687,8 @@ static void pfHandTask(void *) {
       // starvation signal.
       const uint32_t pf_tk_us =
           (h_t0 > src->rd_end) ? (h_t0 - src->rd_end) : 0;
-      if (f_hand < 100 || src->rd_us > 80000 || pf_tk_us > 800000)
+      // first-100-frame trace only with RFAV_TELEMETRY; STALLs always print
+      if ((RFAV_TELEMETRY && f_hand < 100) || src->rd_us > 80000 || pf_tk_us > 800000)
         printf("pfs f=%d rd=%lu ho=%lu tk=%lu b=%u%s\n", f_hand % (int)rf.frame_count,  // S109: live per clip
                (unsigned long)(src->rd_us / 1000),
                (unsigned long)(pf_ho_us / 1000),
@@ -838,6 +843,9 @@ static void prefetchTask(void *) {
     // number drives the slow-episode detector + the per-ring rd_us (pfs rd=
     // stays a per-frame ms).
     const uint32_t pf_rd_ff = (gotn > 0) ? pf_rd_us / (uint32_t)gotn : pf_rd_us;
+#if RFAV_BENCH
+    if (gotn > 0) bench::sdRead(my_gen, pf_rd_ff, gotn);
+#endif
     // S128 telemetry (3): SD slow-episode detector — consecutive frames
     // with rd > 83 ms (the 12 fps budget) = one episode; print when it ends
     // (first fast frame).
@@ -1553,6 +1561,9 @@ static bool makeFrame(int i) {
   g_last_dec_us = dec_us;
   g_last_iv_us  = s_c - s_iv;
   g_last_c_us   = s_cend - s_c;  // S103: composite + per-batch C2M only (mchk+gate removed)
+#if RFAV_BENCH
+  g_last_sd_bytes = (uint32_t)rf.maskBytes() + jpg_got;
+#endif
   return true;
 }
 
@@ -1783,6 +1794,9 @@ static void eventFiredBookkeeping(const char *ev) {
 // Returns the new state index when an event FIRES (av::kStateN = nothing to do).
 static uint8_t dirTick() {
   const av::AvatarDef *avd = av::active();
+#if RFAV_BENCH
+  if (bench::active()) return av::kStateN;  // bench sequences clips itself (no script, no ext events)
+#endif
   // external events first (the WiFi hook) — they bypass the script dwell
   if (s_evq) {
     char ev[32] = {0};
@@ -1911,6 +1925,9 @@ static void playerTask(void *) {
   uint32_t last_err_log = 0;
   int i = 0;
   g_win_start = millis();
+#if RFAV_BENCH
+  bench::begin(g_fsm_state, g_clip_gen, g_csync_errs);
+#endif
 
   for (;;) {
     // S119: TOUCH DRAIN — loop()'s gesture engine posts events; the player
@@ -2116,6 +2133,17 @@ static void playerTask(void *) {
     // place; the terminal state (outro) ends the session and the show
     // restarts at the avatar's initial state; every other state fires
     // <clip>.finished (clip_end guard) -> the FSM transition.
+#if RFAV_BENCH
+    if (i >= rf.frame_count && bench::active()) {
+      enterClipForState(bench::clipDone(g_clip_gen, g_fsm_state, g_clip_name,
+                                        rf.version, g_csync_errs));
+      i = 0;
+      grid_live = false;
+      g_miss_run = 0;
+      ideal_us = esp_timer_get_time();
+      continue;
+    }
+#endif
     if (i >= rf.frame_count) {
       const av::AvatarDef *avd = av::active();
       const uint8_t cur = g_fsm_state;
@@ -2166,6 +2194,9 @@ static void playerTask(void *) {
     g_last_ft_us = ft_us;   // measure even on failure (it still cost time)
     g_ft_sum_us += ft_us;   // -> avg FT (headroom) shown on screen + serial
     if (ft_us > win_maxft_us) win_maxft_us = ft_us;  // per-window worst FT
+#if RFAV_BENCH
+    const uint32_t bench_played0 = g_played;
+#endif
 
     if (ok) {
       // ---- S80 fixed-grid present kick: hold until ideal[i] - kPreUs so
@@ -2221,6 +2252,16 @@ static void playerTask(void *) {
         delay((unsigned long)((slot_end - esp_timer_get_time()) / 1000));
     }
 
+#if RFAV_BENCH
+    if (bench::active()) {
+      bench::Frame bf = {};
+      bf.ft_us = ft_us;           bf.sdw_us = g_last_sd_us;  bf.dec_us = g_last_dec_us;
+      bf.iv_us = g_last_iv_us;    bf.c_us = g_last_c_us;     bf.c2m_us = g_last_c2m_us;
+      bf.pres_us = last_pres_us;  bf.sd_bytes = g_last_sd_bytes;
+      bf.ok = ok;                 bf.presented = (g_played != bench_played0);
+      bench::frame(bf);
+    }
+#endif
     ideal_us += frame_us;
     if (esp_timer_get_time() > ideal_us)  // fell >1 slot behind: re-anchor
       ideal_us = esp_timer_get_time() + frame_us;
@@ -2230,6 +2271,7 @@ static void playerTask(void *) {
       g_win_fps = g_win_frames;
       g_win_frames = 0;
       g_win_start = millis();
+#if RFAV_TELEMETRY
       printf(
           "rfav3: f=%u/%u real=%u fps FT=%lu ms max=%lu ms pres=%lu ms avg=%lu ms (budget %lums) sd=%lu ms dec=%lu iv=%lu c=%lu c2m=%lu us ce=%lu cf=%d jk=%u/%lu cd=%lu drop=%u ms=%u pf=%d pff=%u psram_free=%lu KB ifree=%lu KB ilarg=%lu KB\n",  // S143 FIX-4: internal-SRAM telemetry (root-cause monitor)
           (unsigned)(i % rf.frame_count), (unsigned)rf.frame_count,
@@ -2253,6 +2295,7 @@ static void playerTask(void *) {
           (unsigned long)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
           (unsigned long)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),        // S143 FIX-4: internal free KB
           (unsigned long)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));  // S143 FIX-4: internal largest block KB
+#endif  // RFAV_TELEMETRY
       win_maxft_us = 0;   // S81: was reset before the printf -> max= always 0
       g_win_miss = 0;     // S103: windowed miss count
       g_jk_n = 0;         // S128: windowed jank count
