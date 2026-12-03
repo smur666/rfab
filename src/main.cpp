@@ -54,8 +54,10 @@ extern "C" esp_err_t esp_cache_get_alignment(uint32_t heap_caps, size_t *out_ali
 #include "rfav3.h"
 #include "audio_opus.h"
 #include "avatar.h"   // S122: data-file FSM (avatar.json v1.0.0)
+#include "perf_bench.h"  // RFAV_TELEMETRY (1 Hz line) / RFAV_BENCH (benchmark mode, compiled out by default)
 #include "file_transfer.h"  // S133: Windows -> SD upload (serial; rx task on core 1)
 #include "wifi_sd.h"        // S133: WiFi via on-board ESP32-C6 (esp_hosted SDIO)
+#include <sys/stat.h>
 #include "task_util.h"      // S169: PSRAM task stacks (frees internal SRAM for DMA)
 
 // Hooks added to the copied, patched M5GFX Panel_DSI.cpp (rfab POC):
@@ -198,6 +200,7 @@ struct PSlot {
   uint8_t *jpg;
   uint32_t jpg_len;
   uint32_t frame;   // S87: ABSOLUTE frame index this fill holds (tag)
+  RfFrame  info;    // band / kind of the held frame (rev3: full height)
 };
 PSlot g_slot[kSlots] = {};
 SemaphoreHandle_t g_slot_ready[kSlots] = {};  // slot data valid
@@ -279,6 +282,21 @@ static inline esp_err_t syncTracked(const void *p, size_t size, int dir) {
 // everything. (S100 sentinel/gate state removed S103 — verification done,
 // user-confirmed cyan gone S101 + S102.)
 static uint8_t g_bgst[(kFH * (kFW / 8) + 7) / 8];
+// RFAV-4 render state (spec 5.1). INVARIANT: every fb row outside
+// [g_dirty0, g_dirty1) equals bg (the status chip excepted, it is redrawn on
+// every present). Rev3 clips composite all 1280 rows, so after one the whole
+// fb may differ from bg. Any fb redraw outside makeFrame calls fbRedrawn().
+static int      g_dirty0 = 0, g_dirty1 = kFH;
+static int      g_rendered_anchor = -1;   // frame index whose picture fb holds
+static uint32_t g_rendered_gen = 0;       // ... in this clip generation
+static uint8_t  g_last_kind = 0;          // RF_CONTENT / RF_REPEAT / RF_BLANK
+static uint16_t g_last_first = 0, g_last_rows = kFH, g_last_rr = 0;  // band + restored rows
+static inline void fbRedrawn() {
+  memset(g_bgst, 0, sizeof(g_bgst));
+  g_dirty0 = 0;
+  g_dirty1 = kFH;
+  g_rendered_anchor = -1;
+}
 static inline void slotCacheOp(const void *p, size_t size, int dir) {
   if (!p || !size) return;
   syncTracked(p, size, dir);  // S99: 64 KB chunks + error tracking (was single-shot; 128 B rounding is inside syncChunked)
@@ -302,6 +320,9 @@ uint32_t g_last_sd_us = 0, g_last_dec_us = 0, g_last_ft_us = 0;
 // iv = fb M2C invalidate, c = composite, c2m = trailing fb C2M. The S87/S88
 // 'tp' transpose stage is gone (portrait-native: no transpose).
 uint32_t g_last_iv_us = 0, g_last_c_us = 0, g_last_c2m_us = 0;
+#if RFAV_BENCH
+uint32_t g_last_sd_bytes = 0;  // bench: SD bytes of the last decoded frame (mask + JPEG)
+#endif
 uint64_t g_ft_sum_us = 0;   // cumulative frame-work time -> avg FT (headroom)
 uint32_t g_win_start = 0, g_win_frames = 0, g_win_fps = 0;
 bool     g_sd_ok = false;
@@ -339,7 +360,7 @@ static void bootLog(const char *line) {
 
 static void fatalScreen(const char *title, const char *detail) {
   M5GFX &lcd = M5.Display;
-  memset(g_bgst, 0, sizeof(g_bgst));  // S103: fb redraw outside makeFrame — composite must rewrite all
+  fbRedrawn();  // S103: fb redraw outside makeFrame — composite must rewrite all
   lcd.fillScreen(lcd.color565(24, 12, 12));   // full buffer — rotation-proof
   // S89: fatal text in the kUiRot window (readable like the chip).
   lcd.setRotation(kUiRot);
@@ -626,6 +647,7 @@ struct PbSlot {
   uint32_t rd_us;   // S107: SD read time of the buffered frame (pfs rd=) — S129: BATCH-AMORTIZED per frame
   uint32_t rd_end;  // S107: read-complete micros() — the tk deferral base
   uint8_t  batch;   // S129: frames in the batch that filled this entry (pfs b=)
+  RfFrame  info;    // band / kind (mask_len = valid mask bytes)
   bool     in_use;
 };
 static PbSlot g_pb[kSlots];
@@ -660,15 +682,17 @@ static void pfHandTask(void *) {
     if (src->in_use && src->tag == (uint32_t)f_hand &&
         xSemaphoreTake(g_slot_free[slot], 0) == pdPASS) {
       const uint32_t h_t0 = micros();
-      memcpy(g_slot[slot].mask, src->mask, kMask1b);
+      const uint32_t mlen = src->info.mask_len;  // rev3: kMask1b; rev4: band only
+      memcpy(g_slot[slot].mask, src->mask, mlen);
       memcpy(g_slot[slot].jpg, src->jpg, src->jpg_len);
       const uint32_t hlen = src->jpg_len;
+      g_slot[slot].info = src->info;
       src->in_use = false;  // S107: buffer free — the read task may wrap
       g_slot[slot].jpg_len = hlen;
       g_slot[slot].frame = (uint32_t)f_hand;  // S87: tag (absolute index)
       // S83: writer-side C2M before the ready-give; the give is the
       // happens-before edge to the player.
-      slotWriteback(g_slot[slot].mask, kMask1b);
+      slotWriteback(g_slot[slot].mask, mlen);
       slotWriteback(g_slot[slot].jpg, hlen);
       g_slot_ho_t64[slot] = esp_timer_get_time();  // S108: tag-landed time
       xSemaphoreGive(g_slot_ready[slot]);
@@ -683,7 +707,8 @@ static void pfHandTask(void *) {
       // starvation signal.
       const uint32_t pf_tk_us =
           (h_t0 > src->rd_end) ? (h_t0 - src->rd_end) : 0;
-      if (f_hand < 100 || src->rd_us > 80000 || pf_tk_us > 800000)
+      // first-100-frame trace only with RFAV_TELEMETRY; STALLs always print
+      if ((RFAV_TELEMETRY && f_hand < 100) || src->rd_us > 80000 || pf_tk_us > 800000)
         printf("pfs f=%d rd=%lu ho=%lu tk=%lu b=%u%s\n", f_hand % (int)rf.frame_count,  // S109: live per clip
                (unsigned long)(src->rd_us / 1000),
                (unsigned long)(pf_ho_us / 1000),
@@ -700,7 +725,11 @@ static void pfHandTask(void *) {
         ho_wait_ms += 5;
       else
         ho_wait_ms = 0;  // read still in flight for this buffer
-      if (ho_wait_ms >= 50 && ((ho_wait_ms - 50) % 250) == 0)
+      // Steady state (ring full) waits ~50 ms for every credit, so the 50 ms
+      // trace is per-frame chatter: RFAV_TELEMETRY only. Without it, report
+      // only a real starve (>= 800 ms, the S107 STALL threshold).
+      constexpr uint32_t kHofMs = RFAV_TELEMETRY ? 50 : 800;
+      if (ho_wait_ms >= kHofMs && ((ho_wait_ms - kHofMs) % 250) == 0)
         printf("hof f=%d slot=%d wait=%lu ms — no credit (bank=%u)\n",
                f_hand % (int)rf.frame_count, slot, (unsigned long)ho_wait_ms,  // S109: live per clip
                (unsigned)uxSemaphoreGetCount(g_slot_free[slot]));
@@ -809,6 +838,7 @@ static void prefetchTask(void *) {
     if (g_clip_gen != my_gen) continue;  // S109: a switch raced the ring-full wait
     const uint32_t r_t0 = micros();
     uint32_t gots[kPfBatch] = {0};
+    RfFrame infos[kPfBatch];
     uint8_t *m_bufs[kPfBatch] = {nullptr};
     uint8_t *j_bufs[kPfBatch] = {nullptr};
     for (int k = 0; k < want; k++) {
@@ -828,7 +858,7 @@ static void prefetchTask(void *) {
         pf = SD_MMC.open(g_clip_path);
       }
       gotn = rf.readFramesBatch(pf, f_rel, want, m_bufs, j_bufs, gots,
-                                g_pf_scratch, pf_fd, g_pf_scratch_cap);  // S169: aligned raw fd  // S129: batch (null scratch = legacy 2-seek x1)
+                                g_pf_scratch, pf_fd, g_pf_scratch_cap, infos);  // S169: aligned raw fd  // S129: batch (null scratch = legacy 2-seek x1)
       for (int k = 0; k < gotn && k < want; k++)
         if (gots[k] > kMaxJpeg) { gotn = 0; break; }  // per-frame sanity
     }
@@ -838,6 +868,9 @@ static void prefetchTask(void *) {
     // number drives the slow-episode detector + the per-ring rd_us (pfs rd=
     // stays a per-frame ms).
     const uint32_t pf_rd_ff = (gotn > 0) ? pf_rd_us / (uint32_t)gotn : pf_rd_us;
+#if RFAV_BENCH
+    if (gotn > 0) bench::sdRead(my_gen, pf_rd_ff, gotn);
+#endif
     // S128 telemetry (3): SD slow-episode detector — consecutive frames
     // with rd > 83 ms (the 12 fps budget) = one episode; print when it ends
     // (first fast frame).
@@ -881,9 +914,10 @@ static void prefetchTask(void *) {
     for (int k = 0; k < gotn; k++) {
       const int sl = (f_read + k) % kSlots;
       // S83: writer C2M before the handoff / any DMA read of the buffer.
-      slotWriteback(g_pb[sl].mask, kMask1b);
+      slotWriteback(g_pb[sl].mask, infos[k].mask_len);
       slotWriteback(g_pb[sl].jpg, gots[k]);
       g_pb[sl].jpg_len = gots[k];
+      g_pb[sl].info = infos[k];
       g_pb[sl].tag = (uint32_t)(f_read + k);
       g_pb[sl].rd_us = pf_rd_ff;       // S129: amortized (the handoff prints it, pfs rd=)
       g_pb[sl].batch = (uint8_t)gotn;  // S129: the pfs b= field
@@ -1357,6 +1391,102 @@ static void capInit() {
 }  // namespace s94cap
 #endif  // S94_CAPTURE
 
+// RFAV-4: copy bg rows [r0, r1) into fb (multiples of 16 rows -> every range
+// is 128 B cache-line aligned), C2M per 32-row batch, and mark the groups as
+// holding the bg (row y's skip bits start at bit y*90: byte-aligned for y%4==0).
+static int restoreRows(int r0, int r1) {
+  if (r0 >= r1) return 0;
+  for (int y = r0; y < r1; y += 32) {
+    const int n = (r1 - y) < 32 ? (r1 - y) : 32;
+    memcpy(fb + (size_t)y * kFW, bg_buf + (size_t)y * kFW, (size_t)n * kFW * 2);
+    syncTracked(fb + (size_t)y * kFW, (size_t)n * kFW * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+  }
+  memset(g_bgst + (size_t)r0 * (kFW / 8) / 8, 0xFF, (size_t)(r1 - r0) * (kFW / 8) / 8);
+  return r1 - r0;
+}
+
+// RFAV-4 render (spec 5.4/5.5), called by makeFrame once frame i's record is
+// in mask_buf / j_buf. Differences from the rev3 path: the JPEG holds only the
+// band and decodes into fr_fb at the band's row offset; only the band is
+// invalidated and composited; rows the previous frame covered and this one
+// does not are restored from bg; REPEAT re-presents fb with no work. The decode
+// runs BEFORE any fb write, so a failed decode leaves fb untouched. fb is
+// CPU-only (JDEC writes fr_fb), so it needs no M2C (spec 5.4).
+static bool renderV4(int i, const RfFrame &fi, const uint8_t *j_buf, uint32_t jpg_got,
+                     uint32_t sd_us, bool used_slot, bool slot_given) {
+  if (used_slot && !slot_given) xSemaphoreGive(g_slot_free[i % kSlots]);
+  g_last_sd_us = sd_us;
+  g_last_kind = fi.kind;
+  g_last_first = fi.first;
+  g_last_rows = fi.rows;
+  g_last_rr = 0;
+  g_last_dec_us = g_last_iv_us = g_last_c_us = g_last_c2m_us = 0;
+#if RFAV_BENCH
+  g_last_sd_bytes = fi.mask_len + jpg_got;
+#endif
+  if (fi.kind == RF_REPEAT) {
+    if (g_rendered_gen == g_clip_gen && g_rendered_anchor == (int)fi.anchor)
+      return true;  // fb already holds the picture: present only
+    // the anchor was missed (stale/timeout drop) — fb shows something else
+    printf("frame %d: REPEAT of %u but fb holds %d — drop\n", i, (unsigned)fi.anchor,
+           g_rendered_gen == g_clip_gen ? g_rendered_anchor : -1);
+    return false;
+  }
+  const int b0 = fi.first, b1 = fi.first + fi.rows;
+  const int od0 = g_dirty0, od1 = g_dirty1;
+  uint16_t *dst_rows = fr_fb + (size_t)b0 * kFW;
+  const size_t band_bytes = (size_t)fi.rows * kFW * 2;
+  if (fi.kind == RF_CONTENT) {
+    const uint32_t t1 = micros();
+    uint32_t out_size = 0;
+    const esp_err_t e = jpeg_decoder_process(jdec, &jdec_cfg, j_buf, jpg_got,
+                                             (uint8_t *)dst_rows, (uint32_t)band_bytes,
+                                             &out_size);
+    g_last_dec_us = micros() - t1;
+    if (e != ESP_OK || out_size != band_bytes) {
+      g_decode_fail++;
+      printf("frame %d: JPEG decode FAILED e=%d out=%lu (want %u, band %d+%d)\n", i, (int)e,
+             (unsigned long)out_size, (unsigned)band_bytes, b0, (int)fi.rows);
+      return false;
+    }
+    const uint32_t s_iv = micros();
+    slotInvalidate(dst_rows, band_bytes);  // JDEC wrote PSRAM behind the cache
+    g_last_iv_us = micros() - s_iv;
+  }
+  const uint32_t s_c = micros();
+  int rr = 0;
+  if (fi.kind == RF_BLANK) {
+    rr += restoreRows(od0, od1);
+    g_dirty0 = g_dirty1 = 0;
+  } else {
+    rr += restoreRows(od0, od1 < b0 ? od1 : b0);  // rows above the new band
+    rr += restoreRows(od0 > b1 ? od0 : b1, od1);  // rows below it
+    g_dirty0 = b0;
+    g_dirty1 = b1;
+    for (int y = b0; y < b1; y += 32) {
+      const int n = (b1 - y) < 32 ? (b1 - y) : 32;
+      compositeMaskRows(mask_buf + (size_t)(y - b0) * (kFW / 8), fb + (size_t)y * kFW,
+                        bg_buf + (size_t)y * kFW, fr_fb + (size_t)y * kFW, kFW, y, n);
+      syncTracked(fb + (size_t)y * kFW, (size_t)n * kFW * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    }
+  }
+  const uint32_t s_c2m = micros();
+  g_last_c_us = s_c2m - s_c;
+  // Safety-net C2M over every row written this frame (the rev3 path's
+  // trailing full-frame C2M, limited to the touched rows).
+  int t0r = kFH, t1r = 0;
+  if (od1 > od0) { t0r = od0; t1r = od1; }
+  if (fi.kind == RF_CONTENT) { if (b0 < t0r) t0r = b0; if (b1 > t1r) t1r = b1; }
+  if (t1r > t0r)
+    syncTracked(fb + (size_t)t0r * kFW, (size_t)(t1r - t0r) * kFW * 2,
+                ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+  g_last_c2m_us = micros() - s_c2m;
+  g_last_rr = (uint16_t)rr;
+  g_rendered_anchor = i;
+  g_rendered_gen = g_clip_gen;
+  return true;
+}
+
 // Read + decode + composite frame i into the draw buffer.
 // False on SD/decode failure — the panel keeps the last good frame.
 static bool makeFrame(int i) {
@@ -1366,6 +1496,9 @@ static bool makeFrame(int i) {
   uint32_t  jpg_got = 0;
   bool      used_slot = false;
   bool      slot_given  = false;  // S105: slot credit already returned early
+  RfFrame   finfo;                // band / kind of frame i (rev3: full height)
+  finfo.rows = kFH;
+  finfo.mask_len = kMask1b;
 #if S94_CAPTURE
   // S94 E3: capture trigger for this frame (S129: decl moved INSIDE the gate
   // — with #if 0 the whole block is compiled out, no unused var). One per
@@ -1398,8 +1531,9 @@ static bool makeFrame(int i) {
         // intact: the prefetch C2M'd the slot before the ready-give, and
         // the memcpy->decode/composite chain is CPU->CPU (L2-coherent).
         jpg_got = g_slot[slot].jpg_len;
+        finfo = g_slot[slot].info;
         memcpy(jpg_in, g_slot[slot].jpg, jpg_got);
-        memcpy(mask_buf, g_slot[slot].mask, kMask1b);
+        memcpy(mask_buf, g_slot[slot].mask, finfo.mask_len);
         xSemaphoreGive(g_slot_free[slot]);  // S105: early release
         slot_given = true;
         m_buf = mask_buf;
@@ -1477,7 +1611,7 @@ static bool makeFrame(int i) {
   }
   if (!used_slot) {
     if (!rf.readFrame(rf_file, i % (int)rf.frame_count, mask_buf, jpg_in,
-                      &jpg_got, g_inline_scratch, rf_fd, g_inline_scratch_cap)) {  // S169: aligned raw fd  // S128: combined read (nullptr = legacy)
+                      &jpg_got, g_inline_scratch, rf_fd, g_inline_scratch_cap, &finfo)) {  // S169: aligned raw fd  // S128: combined read (nullptr = legacy)
       g_sd_fail++;
       printf("frame %d: SD read FAILED (%s)\n", i, rf.err);
       // S169: FatFs sticky per-FIL error — reopen so the NEXT frame can read.
@@ -1487,6 +1621,7 @@ static bool makeFrame(int i) {
     }
   }
   const uint32_t sd_us = micros() - t0;   // ~0 when prefetched (slot wait only)
+  if (rf.isV4()) return renderV4(i, finfo, j_buf, jpg_got, sd_us, used_slot, slot_given);
 
   const uint32_t t1 = micros();
   uint32_t out_size = 0;
@@ -1553,6 +1688,17 @@ static bool makeFrame(int i) {
   g_last_dec_us = dec_us;
   g_last_iv_us  = s_c - s_iv;
   g_last_c_us   = s_cend - s_c;  // S103: composite + per-batch C2M only (mchk+gate removed)
+#if RFAV_BENCH
+  g_last_sd_bytes = (uint32_t)rf.maskBytes() + jpg_got;
+#endif
+  // rev3 composites all rows: fb may differ from bg anywhere (a following
+  // rev4 clip restores everything outside its first band).
+  g_dirty0 = 0;
+  g_dirty1 = kFH;
+  g_last_kind = RF_CONTENT;
+  g_last_first = 0;
+  g_last_rows = kFH;
+  g_last_rr = 0;
   return true;
 }
 
@@ -1571,8 +1717,8 @@ static void presentFrame(int idx) {
   // S109: the clip name is on the chip (first field); dropped the "ms"
   // suffixes so the line stays < 720 px at font 1.
   snprintf(s_status, sizeof(s_status),
-           "rfav3 %s f %u/%u %u fps FT %lu/%lu avg %lu/%lu (%lu left) drop %u",
-           g_clip_name,
+           "%s %s f %u/%u %u fps FT %lu/%lu avg %lu/%lu (%lu left) drop %u",
+           rf.isV4() ? "rfv4" : "rfav3", g_clip_name,
            idx + 1, rf.frame_count, g_win_fps,
            (unsigned long)ft_ms, (unsigned long)kBudgetMs,
            (unsigned long)avg_ft_ms, (unsigned long)kBudgetMs,
@@ -1720,6 +1866,7 @@ static bool fsmEvent(uint8_t cur, const char *ev, bool clip_end, bool held,
 // S122: the clip path is DERIVED from the active avatar's name (spec layout
 // /avatars/<name>/rfav/<clip>.rfav). g_clip_name points into the avatar's
 // state table (static lifetime — the built-in def or the boot-loaded SD def).
+static bool ensureSd();
 static void setClipByName(const char *rfav) {
   // S124: spec clip values are STEMs — the firmware appends .rfav (the same
   // rule as avatar.cpp checkClipCoverage's "/avatars/<name>/rfav/<clip>.rfav").
@@ -1727,6 +1874,24 @@ static void setClipByName(const char *rfav) {
   // full names keeps working.
   const size_t n = strlen(rfav);
   const bool hasExt = n >= 5 && strcmp(rfav + n - 5, ".rfav") == 0;
+  // RFAV-4: /avatars/<name>/rfv4/<clip>.rfv4 wins when present, unless
+  // config.json "format" is "rfav" (A/B testing). "rfv4" and the default
+  // "auto" both fall back to the rev3 clip when no .rfv4 exists.
+  if (!hasExt && strcmp(av::configFormat(), "rfav") != 0 && ensureSd()) {
+    snprintf(g_clip_path, sizeof(g_clip_path), "/avatars/%s/rfv4/%s.rfv4",
+             av::activeName(), rfav);
+    // stat(), NOT SD_MMC.exists(): exists() OPENS the file, and the mount's
+    // 5 handles can all be taken at a clip switch (player File + raw fd,
+    // prefetch File + raw fd, audio) -> ENFILE -> a silent fallback to .rfav.
+    char full[112];
+    snprintf(full, sizeof(full), "/sdcard%s", g_clip_path);
+    struct stat st;
+    if (stat(full, &st) == 0) {
+      g_clip_name = rfav;
+      g_open_fails = 0;
+      return;
+    }
+  }
   snprintf(g_clip_path, sizeof(g_clip_path), "/avatars/%s/rfav/%s%s",
            av::activeName(), rfav, hasExt ? "" : ".rfav");
   g_clip_name = rfav;
@@ -1761,10 +1926,10 @@ static void enterClipForState(uint8_t s) {
       g_row_anchor_session = g_dir_session;
     }
   }
-  setClipByName(avd->states[s].clip);
   if (rf_file) { rf_file.close(); rf_file = File(); }
   Rfav3::closeRaw(rf_fd);  // S169
   rf.ok = false;
+  setClipByName(avd->states[s].clip);
   g_clip_gen++;               // re-arm prefetch/handoff (S109) + the audio engine
   g_clip_switch_pending = true;
   g_clip_first_pres_us = 0;   // audio starts 34 ms after this clip's first present
@@ -1783,6 +1948,9 @@ static void eventFiredBookkeeping(const char *ev) {
 // Returns the new state index when an event FIRES (av::kStateN = nothing to do).
 static uint8_t dirTick() {
   const av::AvatarDef *avd = av::active();
+#if RFAV_BENCH
+  if (bench::active()) return av::kStateN;  // bench sequences clips itself (no script, no ext events)
+#endif
   // external events first (the WiFi hook) — they bypass the script dwell
   if (s_evq) {
     char ev[32] = {0};
@@ -1885,7 +2053,7 @@ static bool tryOpenRfa() {
 
 static void playerTask(void *) {
   M5GFX &lcd = M5.Display;
-  memset(g_bgst, 0, sizeof(g_bgst));  // S103: fb redraw outside makeFrame
+  fbRedrawn();  // S103: fb redraw outside makeFrame
   lcd.fillScreen(lcd.color565(10, 12, 18));
   lcd.display(0, 0, kBw, kBh);
 
@@ -1911,6 +2079,9 @@ static void playerTask(void *) {
   uint32_t last_err_log = 0;
   int i = 0;
   g_win_start = millis();
+#if RFAV_BENCH
+  bench::begin(g_fsm_state, g_clip_gen, g_csync_errs);
+#endif
 
   for (;;) {
     // S119: TOUCH DRAIN — loop()'s gesture engine posts events; the player
@@ -2034,7 +2205,7 @@ static void playerTask(void *) {
         }
         // draw the wait state over the background (fb still holds it) —
         // S89: text in the kUiRot window, like the chip.
-        memset(g_bgst, 0, sizeof(g_bgst));  // S103: fb redraw outside makeFrame
+        fbRedrawn();  // S103: fb redraw outside makeFrame
         lcd.fillScreen(lcd.color565(10, 12, 18));
         lcd.setRotation(kUiRot);
         lcd.setTextColor(lcd.color565(255, 200, 120));
@@ -2116,6 +2287,17 @@ static void playerTask(void *) {
     // place; the terminal state (outro) ends the session and the show
     // restarts at the avatar's initial state; every other state fires
     // <clip>.finished (clip_end guard) -> the FSM transition.
+#if RFAV_BENCH
+    if (i >= rf.frame_count && bench::active()) {
+      enterClipForState(bench::clipDone(g_clip_gen, g_fsm_state, g_clip_name,
+                                        rf.version, g_csync_errs));
+      i = 0;
+      grid_live = false;
+      g_miss_run = 0;
+      ideal_us = esp_timer_get_time();
+      continue;
+    }
+#endif
     if (i >= rf.frame_count) {
       const av::AvatarDef *avd = av::active();
       const uint8_t cur = g_fsm_state;
@@ -2166,6 +2348,9 @@ static void playerTask(void *) {
     g_last_ft_us = ft_us;   // measure even on failure (it still cost time)
     g_ft_sum_us += ft_us;   // -> avg FT (headroom) shown on screen + serial
     if (ft_us > win_maxft_us) win_maxft_us = ft_us;  // per-window worst FT
+#if RFAV_BENCH
+    const uint32_t bench_played0 = g_played;
+#endif
 
     if (ok) {
       // ---- S80 fixed-grid present kick: hold until ideal[i] - kPreUs so
@@ -2221,6 +2406,17 @@ static void playerTask(void *) {
         delay((unsigned long)((slot_end - esp_timer_get_time()) / 1000));
     }
 
+#if RFAV_BENCH
+    if (bench::active()) {
+      bench::Frame bf = {};
+      bf.ft_us = ft_us;           bf.sdw_us = g_last_sd_us;  bf.dec_us = g_last_dec_us;
+      bf.iv_us = g_last_iv_us;    bf.c_us = g_last_c_us;     bf.c2m_us = g_last_c2m_us;
+      bf.pres_us = last_pres_us;  bf.sd_bytes = g_last_sd_bytes;
+      bf.ok = ok;                 bf.presented = (g_played != bench_played0);
+      bf.kind = g_last_kind;      bf.rows = g_last_rows;     bf.rr = g_last_rr;
+      bench::frame(bf);
+    }
+#endif
     ideal_us += frame_us;
     if (esp_timer_get_time() > ideal_us)  // fell >1 slot behind: re-anchor
       ideal_us = esp_timer_get_time() + frame_us;
@@ -2230,6 +2426,7 @@ static void playerTask(void *) {
       g_win_fps = g_win_frames;
       g_win_frames = 0;
       g_win_start = millis();
+#if RFAV_TELEMETRY
       printf(
           "rfav3: f=%u/%u real=%u fps FT=%lu ms max=%lu ms pres=%lu ms avg=%lu ms (budget %lums) sd=%lu ms dec=%lu iv=%lu c=%lu c2m=%lu us ce=%lu cf=%d jk=%u/%lu cd=%lu drop=%u ms=%u pf=%d pff=%u psram_free=%lu KB ifree=%lu KB ilarg=%lu KB\n",  // S143 FIX-4: internal-SRAM telemetry (root-cause monitor)
           (unsigned)(i % rf.frame_count), (unsigned)rf.frame_count,
@@ -2253,6 +2450,7 @@ static void playerTask(void *) {
           (unsigned long)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
           (unsigned long)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),        // S143 FIX-4: internal free KB
           (unsigned long)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));  // S143 FIX-4: internal largest block KB
+#endif  // RFAV_TELEMETRY
       win_maxft_us = 0;   // S81: was reset before the printf -> max= always 0
       g_win_miss = 0;     // S103: windowed miss count
       g_jk_n = 0;         // S128: windowed jank count

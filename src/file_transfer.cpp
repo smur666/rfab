@@ -9,6 +9,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
+#include "debug_cmds.h"  // AVATARS / AVATAR <name> / REBOOT
 #include <string.h>
 
 #include "wifi_sd.h"  // S135 (S134 plan): SET_WIFI -> P4 NVS credential store
@@ -202,22 +203,30 @@ void ftRxTask(void *) {
       c = Serial.read();
     } while (c < 0);
 
-    // Collect until '\n' (or a 1 s gap = a partial garbage line -> drop).
+    // Collect until '\n' (or a 1 s gap with no byte = a partial garbage
+    // line -> drop). The byte that ended the wait above is the line's FIRST
+    // character — keep it (it was discarded before; invisible until Serial RX
+    // was actually started: "AVATAR elena" arrived as "VATAR elena").
     size_t len = 0;
-    uint32_t first_ms = millis();
-    bool done = false;
+    bool done = (c == '\n');
+    if (c != '\n' && c != '\r') s_line[len++] = (char)c;
+    uint32_t last_ms = millis();
     while (!done) {
       c = Serial.read();
       if (c >= 0) {
+        last_ms = millis();  // gap = since the LAST byte (hand-typed lines)
         if (c == '\n') { done = true; break; }
         if (c == '\r') continue;
         if (len < kLineSize - 1) s_line[len++] = (char)c;
-      } else if (millis() - first_ms > kLineGapMs) {
+      } else if (millis() - last_ms > kLineGapMs) {
         break;
+      } else {
+        vTaskDelay(1);  // don't spin core 1 between bytes
       }
     }
     s_line[len] = '\0';
     if (len == 0) continue;
+    if (dbg_command(s_line)) continue;  // debug_cmds.h: avatar switch, reboot
     if (strncmp(s_line, "UPLOAD ", 7) == 0) {
       handleUpload(s_line);
     } else if (strncmp(s_line, "SET_WIFI ", 9) == 0) {  // S135 (S134 plan)
@@ -243,6 +252,18 @@ void ft_init() {
     s_buf = (uint8_t *)heap_caps_malloc(kBufSize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!s_buf) return;
   }
+  // Serial (= HWCDC, the USB Serial/JTAG port: ARDUINO_USB_MODE=1 +
+  // CDC_ON_BOOT=1) must be STARTED to receive anything: without begin() it has
+  // no RX queue, Serial.read() is always -1 and the host's bytes are never
+  // drained (host writes stall -> "no reply"). Nothing else begins it: the
+  // pinned M5Unified only calls Serial.begin() when cfg.serial_baudrate != 0
+  // (default 0), and the Arduino core auto-begins only the TinyUSB CDC
+  // (USB_MODE=0). printf() kept working all along because the IDF console
+  // writes the USB Serial/JTAG FIFO directly, so the missing RX path was
+  // invisible. Baud is ignored on HWCDC. 4 KB RX buffer: UPLOAD streams raw
+  // bytes and the default 256 B overflows between readBytes() calls.
+  Serial.setRxBufferSize(4096);
+  Serial.begin(115200);
   Serial.setTimeout(20);  // bounds Serial.read() from the rx task
   if (xTaskCreatePinnedToCore(ftRxTask, "ft_rx", 8192, nullptr, 1, nullptr,
                               1) != pdPASS) {

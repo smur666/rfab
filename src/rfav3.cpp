@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <esp_rom_crc.h>
 
 namespace {
 // Read exactly `len` bytes (the SD layer chunks underneath).
@@ -105,12 +106,15 @@ void Rfav3::closeRaw(int &fd) {
 bool Rfav3::open(File &f) {
   ok = false;
   err[0] = 0;
-  if (!off || !jpeg_len) {  // S169: PSRAM tables, once per instance
-    off = (uint32_t *)heap_caps_calloc(MAX_FRAMES, sizeof(uint32_t),
-                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    jpeg_len = (uint32_t *)heap_caps_calloc(MAX_FRAMES, sizeof(uint32_t),
-                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!off || !jpeg_len) {
+  if (!off || !jpeg_len || !first_row) {  // S169: PSRAM tables, once per instance
+    constexpr uint32_t kCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    off = (uint32_t *)heap_caps_calloc(MAX_FRAMES, sizeof(uint32_t), kCaps);
+    jpeg_len = (uint32_t *)heap_caps_calloc(MAX_FRAMES, sizeof(uint32_t), kCaps);
+    first_row = (uint16_t *)heap_caps_calloc(MAX_FRAMES, sizeof(uint16_t), kCaps);
+    row_count = (uint16_t *)heap_caps_calloc(MAX_FRAMES, sizeof(uint16_t), kCaps);
+    anchor_of = (uint16_t *)heap_caps_calloc(MAX_FRAMES, sizeof(uint16_t), kCaps);
+    kind_of = (uint8_t *)heap_caps_calloc(MAX_FRAMES, sizeof(uint8_t), kCaps);
+    if (!off || !jpeg_len || !first_row || !row_count || !anchor_of || !kind_of) {
       snprintf(err, sizeof(err), "frame table PSRAM alloc failed");
       return false;
     }
@@ -137,8 +141,9 @@ bool Rfav3::open(File &f) {
   memcpy(&frame_data_size,    h + 24, 4);
   memcpy(&hdr_crc,            h + 28, 4);
 
+  if (version == 4) return openV4(f, h);
   if (version != 3) {
-    snprintf(err, sizeof(err), "unsupported version %u (want 3)", version);
+    snprintf(err, sizeof(err), "unsupported version %u (want 3 or 4)", version);
     return false;
   }
   if (width == 0 || height == 0) {
@@ -195,20 +200,197 @@ bool Rfav3::open(File &f) {
     }
     off[i] = o;
     jpeg_len[i] = j;
+    first_row[i] = 0;          // rev3 = one full-height band
+    row_count[i] = height;
+    anchor_of[i] = i;
+    kind_of[i] = RF_CONTENT;
   }
+  n_repeat = n_blank = 0;
 
   ok = true;
   return true;
 }
 
+// RFAV-4 header extras + table (spec 5.2 / 9). `h` = the 64-B header,
+// already parsed into the common fields by open().
+bool Rfav3::openV4(File &f, const uint8_t *h) {
+  band_align  = h[14];
+  orientation = h[15];
+  memcpy(&max_rows, h + 32, 2);
+  memcpy(&max_mask, h + 36, 4);
+  memcpy(&max_jpeg, h + 40, 4);
+  memcpy(&max_rec,  h + 44, 4);
+  if (hdr_crc) {  // zlib crc32 over the header with the crc field zeroed
+    uint8_t hz[64];
+    memcpy(hz, h, 64);
+    memset(hz + 28, 0, 4);
+    const uint32_t c = esp_rom_crc32_le(0, hz, sizeof(hz));
+    if (c != hdr_crc)  // warn only: a bad CRC with a valid table still plays
+      printf("rfav4: header crc %08lx != stored %08lx\n", (unsigned long)c,
+             (unsigned long)hdr_crc);
+  }
+  if (width == 0 || height == 0 || width % 16) {
+    snprintf(err, sizeof(err), "v4: width %u not a multiple of 16", width);
+    return false;
+  }
+  if (band_align < 16 || height % band_align) {
+    snprintf(err, sizeof(err), "v4: band_align %u bad for height %u", band_align, height);
+    return false;
+  }
+  if (fps == 0 || fps > 60) {
+    snprintf(err, sizeof(err), "fps %u out of range", fps);
+    return false;
+  }
+  if (!hasMask() || mask4Bit()) {
+    snprintf(err, sizeof(err), "v4: needs has_mask and a 1-bit mask (flags 0x%02x)", flags);
+    return false;
+  }
+  if (frame_count == 0 || frame_count > MAX_FRAMES) {
+    snprintf(err, sizeof(err), "frame_count %u out of range", frame_count);
+    return false;
+  }
+  if (frame_table_offset < 64) {
+    snprintf(err, sizeof(err), "frame_table_offset %lu too small",
+             (unsigned long)frame_table_offset);
+    return false;
+  }
+  if (!f.seek(frame_table_offset)) {
+    snprintf(err, sizeof(err), "seek to table failed");
+    return false;
+  }
+  const uint64_t data_end = (uint64_t)frame_data_offset + frame_data_size;
+  n_repeat = n_blank = 0;
+  for (uint16_t i = 0; i < frame_count; i++) {
+    uint8_t e[16];
+    if (!readAll(f, e, sizeof(e))) {
+      snprintf(err, sizeof(err), "table: short read at entry %u", i);
+      return false;
+    }
+    uint32_t sector, lf;
+    uint16_t fr, rc;
+    memcpy(&sector, e + 0, 4);
+    memcpy(&fr, e + 4, 2);
+    memcpy(&rc, e + 6, 2);
+    memcpy(&lf, e + 8, 4);
+    const uint32_t jl = lf & 0x00FFFFFFu;
+    const bool rep = (lf >> 24) & 0x01;
+    if (rep) {
+      if (i == 0 || sector || fr || rc || jl) {
+        snprintf(err, sizeof(err), "table: frame %u bad REPEAT entry", i);
+        return false;
+      }
+      off[i] = 0; jpeg_len[i] = 0; first_row[i] = 0; row_count[i] = 0;
+      anchor_of[i] = anchor_of[i - 1];
+      kind_of[i] = RF_REPEAT;
+      n_repeat++;
+      continue;
+    }
+    if (fr % band_align || rc % band_align || (uint32_t)fr + rc > height ||
+        (rc == 0) != (jl == 0)) {
+      snprintf(err, sizeof(err), "table: frame %u bad band %u+%u (jpeg %lu)", i, fr,
+               rc, (unsigned long)jl);
+      return false;
+    }
+    off[i] = sector * 512u;
+    jpeg_len[i] = jl;
+    first_row[i] = fr;
+    row_count[i] = rc;
+    anchor_of[i] = i;
+    kind_of[i] = rc ? RF_CONTENT : RF_BLANK;
+    if (!rc) { n_blank++; continue; }
+    const size_t rl = recordLenOf(i);
+    if (off[i] < frame_data_offset || off[i] + (uint64_t)rl > data_end ||
+        rc > max_rows || rl > max_rec) {
+      snprintf(err, sizeof(err), "table: frame %u record %lu+%u outside data/maxima", i,
+               (unsigned long)off[i], (unsigned)rl);
+      return false;
+    }
+  }
+  ok = true;
+  return true;
+}
+
+// RFAV-4 batch read. REPEAT / blank frames carry no bytes and ride along for
+// free; content records must be physically consecutive (record k+1 starts
+// where record k ends — the encoder writes them in order). One aligned
+// transfer covers the first..last content record of the batch.
+int Rfav3::readBatchV4(File &f, int i0, int count, uint8_t *const *mask_bufs,
+                       uint8_t *const *jpg_bufs, uint32_t *jpg_gots, uint8_t *scratch,
+                       int fd, size_t scratch_cap, RfFrame *infos) {
+  int first_data = -1;
+  uint32_t next = 0, end = 0;
+  for (int k = 0; k < count; k++) {
+    const int i = i0 + k;
+    if (kind_of[i] != RF_CONTENT) continue;
+    const size_t rl = recordLenOf(i);
+    if (first_data >= 0 && off[i] != next) { count = k; break; }  // gap: stop here
+    if (first_data >= 0 && scratch_cap &&
+        (size_t)(off[i] + rl - off[i0 + first_data]) + kAlignSlack > scratch_cap) {
+      count = k;
+      break;
+    }
+    if (first_data < 0) first_data = k;
+    next = end = off[i] + (uint32_t)rl;
+  }
+  if (count < 1) count = 1;
+  uint8_t *p = nullptr;
+  if (first_data >= 0) {
+    const uint32_t start = off[i0 + first_data];
+    const size_t total = end - start;
+    int ar = -1;
+    if (scratch && fd >= 0) {
+      ar = alignedRead(fd, start, total, scratch, scratch_cap, &p);
+      if (ar == 0) {
+        snprintf(err, sizeof(err), "v4 batch: raw aligned read failed (%d frames, errno %d)",
+                 count, s_raw_errno);
+        return 0;
+      }
+    }
+    if (ar != 1) {
+      if (!scratch) {  // no scratch: direct reads, one frame
+        const int i = i0 + first_data;
+        count = first_data + 1;
+        if (!f.seek(off[i]) || !readAll(f, mask_bufs[first_data], maskLenOf(i)) ||
+            !f.seek(off[i] + jpegOffsetIn(i)) ||
+            !readAll(f, jpg_bufs[first_data], jpeg_len[i])) {
+          snprintf(err, sizeof(err), "v4: frame %d direct read failed", i);
+          return 0;
+        }
+      } else {
+        if (!f.seek(start) || !readAll(f, scratch, total) || !scratchC2M(scratch, total)) {
+          snprintf(err, sizeof(err), "v4 batch: File read failed (%d frames)", count);
+          return 0;
+        }
+        p = scratch;
+      }
+    }
+  }
+  for (int k = 0; k < count; k++) {
+    const int i = i0 + k;
+    if (infos) frameInfo(i, infos[k]);
+    if (jpg_gots) jpg_gots[k] = (kind_of[i] == RF_CONTENT) ? jpeg_len[i] : 0;
+    if (kind_of[i] != RF_CONTENT || !p) continue;
+    const uint8_t *rec = p + (off[i] - off[i0 + first_data]);
+    memcpy(mask_bufs[k], rec, maskLenOf(i));
+    memcpy(jpg_bufs[k], rec + jpegOffsetIn(i), jpeg_len[i]);
+  }
+  return count;
+}
+
 bool Rfav3::readFrame(File &f, int i, uint8_t *mask_buf, uint8_t *jpg_buf,
                       uint32_t *jpg_got, uint8_t *scratch, int fd,
-                      size_t scratch_cap) {
+                      size_t scratch_cap, RfFrame *info) {
   if (i < 0 || (uint32_t)i >= frame_count) {
     snprintf(err, sizeof(err), "readFrame: bad index %d", i);
     return false;
   }
   if (jpg_got) *jpg_got = 0;
+  if (info) frameInfo(i, *info);
+  if (isV4()) {
+    uint8_t *mb_[1] = {mask_buf};
+    uint8_t *jb_[1] = {jpg_buf};
+    return readBatchV4(f, i, 1, mb_, jb_, jpg_got, scratch, fd, scratch_cap, info) == 1;
+  }
   const size_t mb = maskBytes();
   const uint32_t base = off[i];
   const uint32_t jl = jpeg_len[i];
@@ -276,7 +458,8 @@ bool Rfav3::readFrame(File &f, int i, uint8_t *mask_buf, uint8_t *jpg_buf,
 int Rfav3::readFramesBatch(File &f, int i0, int count,
                            uint8_t *const *mask_bufs,
                            uint8_t *const *jpg_bufs, uint32_t *jpg_gots,
-                           uint8_t *scratch, int fd, size_t scratch_cap) {
+                           uint8_t *scratch, int fd, size_t scratch_cap,
+                           RfFrame *infos) {
   if (i0 < 0 || (uint32_t)i0 >= frame_count) {
     snprintf(err, sizeof(err), "readFramesBatch: bad index %d", i0);
     return 0;
@@ -284,10 +467,15 @@ int Rfav3::readFramesBatch(File &f, int i0, int count,
   if (count < 1) count = 1;
   const uint32_t left = frame_count - (uint32_t)i0;
   if ((uint32_t)count > left) count = (int)left;
+  if (isV4())
+    return readBatchV4(f, i0, count, mask_bufs, jpg_bufs, jpg_gots, scratch, fd,
+                       scratch_cap, infos);
+  if (infos)
+    for (int k = 0; k < count; k++) frameInfo(i0 + k, infos[k]);
   if (!scratch) {
     // Defensive: no scratch -> ONE frame via the legacy 2-seek path.
     if (count > 1) count = 1;
-    return readFrame(f, i0, mask_bufs[0], jpg_bufs[0], jpg_gots, nullptr) ? 1 : 0;
+    return readFrame(f, i0, mask_bufs[0], jpg_bufs[0], jpg_gots, nullptr, -1, 0, infos) ? 1 : 0;
   }
   const size_t mb = maskBytes();
   // Contiguity from the TABLE (no SD access): frame k+1 must start exactly

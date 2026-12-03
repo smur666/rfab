@@ -5,9 +5,11 @@
 //   { version, name, bg, state_machine (companion_anim_fsm v1.0.0),
 //     script (director rows), tuning }
 // Paths are DERIVED from name (fixed layout, spec: docs/Tab5/avatar_json_spec.md):
-//   clips:  /avatars/<name>/rfav/<clip>.rfav
+//   clips:  /avatars/<name>/rfv4/<clip>.rfv4  (RFAV-4, preferred), else
+//           /avatars/<name>/rfav/<clip>.rfav  (RFAV-3)
 //   audio:  /avatars/<name>/34k_opus/<stem>.34k.opus
-//   bg:     /avatars/<bg>   (avatar's own file; fallbacks stay in firmware)
+//   bg:     /avatars/<bg>, else /avatars/<name>/<bg>, else
+//           /avatars/<name>/background.jpg (fallbacks stay in firmware)
 //
 // S132: load() first reads /avatars/config.json ({"active":"<model>",
 // "bg":"<file>.jpg"}) — the data-driven control plane: swap avatars (or
@@ -33,7 +35,7 @@ constexpr uint8_t kStateN  = 0xFF;   // "no state" sentinel (dirTick return)
 
 struct State {
   char     name[24];      // state name (FSM identity)
-  char     clip[24];      // .rfav stem (no extension)
+  char     clip[24];      // clip file stem (no .rfv4 / .rfav)
   bool     loop;          // clip exhausted -> replay in place (no event)
   bool     auto_return;   // fires <name>.finished at clip end -> back to idle
   bool     terminal;      // absorbing (session end)
@@ -75,6 +77,7 @@ const AvatarDef *active();      // never null (built-in fallback guaranteed)
 const char      *activeName();  // active()->name
 bool             fromSd();      // true = an SD avatar.json is active
 const char       *configBg();   // S132: config.json "bg" override ("" = none)
+const char       *configFormat(); // config.json "format": "auto" (default), "rfv4", "rfav"
 
 // S132: config.json "active" first, then the candidate list; first VALID one
 // wins and becomes active. SD absent / all invalid -> built-in Elena.

@@ -19,10 +19,10 @@
 //      Elena (avatar_elena.h, the S121 tables verbatim) — the device never
 //      wedges.
 //
-// Spec rule 6 — on-device clip coverage (LOG-ONLY): every state's
-// /avatars/<name>/rfav/<clip>.rfav must open + parse as RFAV-3 and be
-// 720x1280. Failures warn per clip; the show continues (a missing clip
-// renders the background).
+// Spec rule 6 — on-device clip coverage (LOG-ONLY): every state's clip —
+// /avatars/<name>/rfv4/<clip>.rfv4, else /avatars/<name>/rfav/<clip>.rfav —
+// must open + parse (RFAV-4 or RFAV-3) and be 720x1280. Failures warn per
+// clip; the show continues (a missing clip renders the background).
 // ============================================================================
 
 #include "avatar.h"
@@ -44,6 +44,7 @@ bool s_from_sd = false;
 bool s_from_config = false;  // S132: the active pick came from config.json
 char s_cfg_active[32] = {};  // S132: config.json "active" ("" = not set)
 char s_cfg_bg[48] = {};      // S132: config.json "bg" override ("" = not set)
+char s_cfg_fmt[8] = "auto";  // config.json "format": auto | rfv4 | rfav
 
 // Fallback priority order (pre-S132 behavior; also the no-config default).
 const char *const kCandidates[] = {"elena", "neko_voss"};
@@ -343,32 +344,49 @@ bool parseAndValidate(const char *buf, size_t n, AvatarDef &d) {
 }
 
 // Spec rule 6 — on-device clip coverage (LOG-ONLY; the show continues).
+// Each state's clip is looked for in the order the player uses (main.cpp
+// setClipByName): /avatars/<name>/rfv4/<clip>.rfv4 first (unless config.json
+// "format" is "rfav"), then /avatars/<name>/rfav/<clip>.rfav. A clip is only
+// MISSING when neither exists — an avatar may ship rfv4 only (the
+// webm_to_rfv4.py + avatar_json.py package) or rfav only (older sets).
 void checkClipCoverage(const AvatarDef *d) {
+  // S127: Rfav3 carries MAX_FRAMES-sized tables (~50 KB) — function-static,
+  // NOT on loopTask's 8 KB stack (a stack-local probe died in a canary trip).
+  static Rfav3 probe;
+  const bool want_v4 = strcmp(s_cfg_fmt, "rfav") != 0;
+  int n_v4 = 0, n_v3 = 0, n_missing = 0;
   for (int s = 0; s < d->nStates; s++) {
     char cp[96];
-    snprintf(cp, sizeof(cp), "/avatars/%s/rfav/%s.rfav", d->name, d->states[s].clip);
-    File cf = SD_MMC.open(cp);
+    File cf;
+    for (int pass = 0; pass < 2 && !cf; pass++) {
+      const bool v4 = (pass == 0) == want_v4;
+      snprintf(cp, sizeof(cp), v4 ? "/avatars/%s/rfv4/%s.rfv4" : "/avatars/%s/rfav/%s.rfav",
+               d->name, d->states[s].clip);
+      if (SD_MMC.exists(cp)) cf = SD_MMC.open(cp);
+    }
     if (!cf) {
-      printf("avatar: clip MISSING — %s (state '%s'; renders bg until fixed)\n",
-             cp, d->states[s].name);
+      printf("avatar: clip MISSING — %s (state '%s': no .rfv4 or .rfav; renders bg until fixed)\n",
+             d->states[s].clip, d->states[s].name);
+      n_missing++;
       continue;
     }
-    // S127: Rfav3 carries two MAX_FRAMES(4096) uint32 tables = ~33 KB — on
-    // loopTask's 8 KB stack the first SD-success boot died in a stack
-    // canary trip (Guru 'Stack protection fault', SP ~25 KB under the
-    // stack floor) the instant this frame was allocated. This path had
-    // never run before (the validator always failed first). Function-
-    // static, same pattern as s_buf/doc/s_sd above.
-    static Rfav3 probe;
     if (!probe.open(cf)) {
-      printf("avatar: clip BAD HEADER — %s (state '%s'): %s\n", cp,
-             d->states[s].name, probe.err);
+      printf("avatar: clip BAD HEADER — %s (state '%s'): %s\n", cp, d->states[s].name, probe.err);
     } else if (probe.width != 720 || probe.height != 1280) {
-      printf("avatar: clip is %ux%u, expected 720x1280 — %s (state '%s')\n",
-             probe.width, probe.height, cp, d->states[s].name);
+      printf("avatar: clip is %ux%u, expected 720x1280 — %s (state '%s')\n", probe.width,
+             probe.height, cp, d->states[s].name);
+    } else if (probe.isV4()) {
+      n_v4++;
+      printf("avatar: rfv4 ok — %s: %u frames, max band %u rows, %lu repeat, %lu blank\n", cp,
+             probe.frame_count, probe.max_rows, (unsigned long)probe.n_repeat,
+             (unsigned long)probe.n_blank);
+    } else {
+      n_v3++;
     }
     cf.close();
   }
+  printf("avatar: clips — %d rfv4, %d rfav, %d missing (of %d states)\n", n_v4, n_v3, n_missing,
+         d->nStates);
 }
 
 }  // namespace
@@ -379,6 +397,7 @@ const AvatarDef *active() { return s_active; }
 const char *activeName()   { return s_active->name; }
 bool fromSd()              { return s_from_sd; }
 const char *configBg()     { return s_cfg_bg; }  // S132: "" = no override
+const char *configFormat() { return s_cfg_fmt; }
 
 // S132: load one model's /avatars/<name>/avatar.json. On success: set
 // s_active (the shared s_sd home), print, check clip coverage, return true.
@@ -465,6 +484,9 @@ bool readConfig() {
   if (bg && bg[0] && strlen(bg) < sizeof(s_cfg_bg) && !strchr(bg, '/') &&
       !strchr(bg, '\\') && bg[0] != '.')
     snprintf(s_cfg_bg, sizeof(s_cfg_bg), "%s", bg);
+  const char *fmt = doc["format"].as<const char *>();
+  if (fmt && (!strcmp(fmt, "auto") || !strcmp(fmt, "rfv4") || !strcmp(fmt, "rfav")))
+    snprintf(s_cfg_fmt, sizeof(s_cfg_fmt), "%s", fmt);
   return true;
 }
 

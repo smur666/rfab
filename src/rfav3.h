@@ -24,6 +24,30 @@
 #include <Arduino.h>
 #include <SD_MMC.h>
 
+// RFAV-4 (docs/rfav4_720p_spec_rev4.md) is read by the SAME class: open()
+// accepts version 3 or 4 and fills one per-frame description, so the player
+// needs no second reader. Rev3 frames describe themselves as a full-height
+// band (first_row 0, rows = height); every rev3 code path is unchanged.
+//
+// RFAV-4 header (64 B, little-endian; v3 fields keep their offsets):
+//   12 u16 frame_count  14 u8 band_align (16)  15 u8 stored_orientation
+//   16 u32 frame_table_offset  20 u32 frame_data_offset  24 u32 frame_data_size
+//   28 u32 crc32_header (zlib, computed with this field = 0)
+//   32 u16 max_band_rows  34 u16 reserved  36 u32 max_mask_stored
+//   40 u32 max_jpeg_stored  44 u32 max_record_len
+// Table entry (16 B): u32 sector | u16 first_row | u16 row_count |
+//                     u32 jpeg_len (bits 0-23) + eflags (bits 24-31; b0 REPEAT) |
+//                     u32 crc32(mask band + JPEG)
+// Record at sector*512: [mask row_count*90 B][pad to 512][JPEG][pad to 512].
+enum : uint8_t { RF_CONTENT = 0, RF_REPEAT = 1, RF_BLANK = 2 };
+struct RfFrame {
+  uint16_t first = 0;     // first canvas row of the band (multiple of 16)
+  uint16_t rows = 0;      // band height (0 = no band)
+  uint16_t anchor = 0;    // frame whose picture this frame shows (REPEAT -> earlier)
+  uint8_t  kind = RF_CONTENT;
+  uint32_t mask_len = 0;  // valid mask bytes delivered (rows * width/8)
+};
+
 struct Rfav3 {
   static constexpr uint16_t MAX_FRAMES = 4096;
 
@@ -47,8 +71,41 @@ struct Rfav3 {
   // S169: the two MAX_FRAMES tables (32 KB) live in PSRAM, allocated on the
   // first open() — as plain arrays they cost 32 KB of INTERNAL .bss per
   // Rfav3 instance (rf + avatar.cpp's coverage probe = 64 KB).
-  uint32_t *off      = nullptr;  // absolute mask offset
+  uint32_t *off      = nullptr;  // absolute mask offset (v4: record offset = sector*512)
   uint32_t *jpeg_len = nullptr;
+  // v4 per-frame band (v3: 0 / height / CONTENT / anchor = i). PSRAM, once.
+  uint16_t *first_row = nullptr;
+  uint16_t *row_count = nullptr;
+  uint16_t *anchor_of = nullptr;
+  uint8_t  *kind_of   = nullptr;
+  // v4 header extras
+  uint8_t  band_align = 0, orientation = 0;
+  uint16_t max_rows = 0;
+  uint32_t max_mask = 0, max_jpeg = 0, max_rec = 0;
+  uint32_t n_repeat = 0, n_blank = 0;  // v4 counts (open-time)
+
+  bool isV4() const { return version == 4; }
+  size_t strideBytes() const { return (size_t)width / 8; }
+  // valid mask bytes for frame i (v3: the whole canvas mask)
+  size_t maskLenOf(int i) const {
+    return isV4() ? (size_t)row_count[i] * strideBytes() : maskBytes();
+  }
+  // bytes on the card for frame i's record (0 = REPEAT / blank)
+  size_t recordLenOf(int i) const {
+    if (!isV4()) return maskBytes() + jpeg_len[i];
+    if (kind_of[i] != RF_CONTENT) return 0;
+    return ((maskLenOf(i) + 511) & ~(size_t)511) + ((jpeg_len[i] + 511) & ~(size_t)511);
+  }
+  size_t jpegOffsetIn(int i) const {  // JPEG start inside the record
+    return isV4() ? ((maskLenOf(i) + 511) & ~(size_t)511) : maskBytes();
+  }
+  void frameInfo(int i, RfFrame &fi) const {
+    fi.first = first_row[i];
+    fi.rows = row_count[i];
+    fi.anchor = anchor_of[i];
+    fi.kind = kind_of[i];
+    fi.mask_len = (fi.kind == RF_CONTENT) ? (uint32_t)maskLenOf(i) : 0;
+  }
 
   bool   loopFlag()  const { return (flags & 0x01) != 0; }
   bool   hasMask()   const { return (flags & 0x02) != 0; }
@@ -82,7 +139,7 @@ struct Rfav3 {
   //             under WiFi. Anything else -> the File path above (unchanged).
   bool readFrame(File &f, int i, uint8_t *mask_buf, uint8_t *jpg_buf,
                  uint32_t *jpg_got = nullptr, uint8_t *scratch = nullptr,
-                 int fd = -1, size_t scratch_cap = 0);
+                 int fd = -1, size_t scratch_cap = 0, RfFrame *info = nullptr);
 
   // S129 BATCH READ: up to `count` frames starting at i0 in ONE contiguous
   // SD transfer. rev3 frames are [mask][jpeg] back-to-back, so a run of
@@ -103,7 +160,8 @@ struct Rfav3 {
   //                 (pre-S169 the batch was only bounded by kMaxJpeg sizing).
   int readFramesBatch(File &f, int i0, int count, uint8_t *const *mask_bufs,
                       uint8_t *const *jpg_bufs, uint32_t *jpg_gots,
-                      uint8_t *scratch, int fd = -1, size_t scratch_cap = 0);
+                      uint8_t *scratch, int fd = -1, size_t scratch_cap = 0,
+                      RfFrame *infos = nullptr);
 
   // S169: open/close a raw read-only VFS fd for `sd_path` (an SD_MMC path
   // like "/avatars/x/rfav/y.rfav"; the "/sdcard" mount prefix is added).
@@ -118,4 +176,10 @@ struct Rfav3 {
                          size_t cap, uint8_t **out);
   // Extra scratch bytes the aligned path needs beyond the payload.
   static constexpr size_t kAlignSlack = 1024;
+
+ private:
+  bool openV4(File &f, const uint8_t *h);
+  int  readBatchV4(File &f, int i0, int count, uint8_t *const *mask_bufs,
+                   uint8_t *const *jpg_bufs, uint32_t *jpg_gots, uint8_t *scratch,
+                   int fd, size_t scratch_cap, RfFrame *infos);
 };
