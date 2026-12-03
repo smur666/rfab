@@ -50,6 +50,27 @@ static lgfx::v1::Panel_DSI *s_rfab_panel = nullptr;
 static volatile bool     s_rfab_dma_inflight = false;
 static int64_t           s_rfab_dma_kick_us  = 0;
 static volatile uint32_t s_rfab_color_done   = 0;
+// RFAV-4 fix: on_frame_buf_complete fires on EVERY panel refresh (~60 Hz),
+// not per present, so it must NOT clear s_rfab_dma_inflight — when it did
+// (both events shared on_refresh_done), the gate opened mid-copy ~1 time in
+// 2-3 and the player rewrote rows the DMA2D had not copied yet. Rev3 hid it
+// (its first fb write comes ~13 ms of full-frame decode later); rev4's band
+// decode is 3-8 ms and its first write is the UI restore in the LAST rows the
+// copy reaches -> the right-hand avatar controls flashed. That event now only
+// releases the waitDisplay() semaphore (s_rfab_refresh_sem); the in-flight
+// flag is cleared by on_color_trans_done (copy done) alone.
+static SemaphoreHandle_t s_rfab_refresh_sem = nullptr;
+static bool rfab_on_frame_buf_complete(esp_lcd_panel_handle_t panel,
+                                       esp_lcd_dpi_panel_event_data_t *edata,
+                                       void *user_ctx) {
+  (void)panel;
+  (void)edata;
+  (void)user_ctx;
+  if (!s_rfab_refresh_sem) return false;
+  BaseType_t high_task_woken = pdFALSE;
+  xSemaphoreGiveFromISR(s_rfab_refresh_sem, &high_task_woken);
+  return high_task_woken == pdTRUE;
+}
 
 namespace lgfx
 {
@@ -221,7 +242,10 @@ namespace lgfx
     }
     if (_refresh_done_sem && _disp_panel_handle) {
       esp_lcd_dpi_panel_event_callbacks_t dpi_cbs = {};
-      dpi_cbs.on_frame_buf_complete = on_refresh_done;
+      s_rfab_refresh_sem = _refresh_done_sem;
+      // refresh events only release waitDisplay(); copy-done alone un-kicks the
+      // present gate (see s_rfab_refresh_sem above)
+      dpi_cbs.on_frame_buf_complete = rfab_on_frame_buf_complete;
       dpi_cbs.on_color_trans_done = on_refresh_done;  // S101 FIX B: copy-done = exact un-kick
       (void)esp_lcd_dpi_panel_register_event_callbacks(_disp_panel_handle,
                                                        &dpi_cbs, this);
@@ -286,9 +310,8 @@ namespace lgfx
   {
     (void)panel;
     (void)edata;
-    // S101 FIX B: DMA2D copy is done (on_color_trans_done) or the frame
-    // buffer is reusable (on_frame_buf_complete) — either way the present
-    // side is un-kicked. Double-clear is a no-op; the sem give is harmless.
+    // S101 FIX B: on_color_trans_done only (RFAV-4 fix) — the DMA2D copy of
+    // the draw buffer is done, so the player may rewrite it.
     s_rfab_dma_inflight = false;
     s_rfab_color_done++;
     auto self = static_cast<Panel_DSI*>(user_ctx);

@@ -7,6 +7,8 @@ Commands (receiver: src/debug_cmds.cpp, dispatched by the file-transfer task):
     AVATAR <name> norestart  write config.json only (next boot)
     FORMAT auto|rfv4|rfav    clip format to play (config.json "format") and reboot
     REBOOT                   restart the Tab5
+    SET_WIFI <ssid> [<pass>] WiFi credentials -> NVS (bare SET_WIFI clears)
+    SET_TOKEN <hex>          rfab.ai device token -> NVS (living-avatar build; never echoed)
 
 Usage (STOP the serial monitor first — the port is shared):
     python scripts/tab5_cmd.py --port COM8 AVATARS
@@ -25,7 +27,7 @@ try:
 except ImportError:
     sys.exit("pyserial is required: pip install pyserial")
 
-REPLIES = ("AVATARS", "AVATAR_", "AVATAR ", "FORMAT_", "REBOOT", "ft: (line ignored")
+REPLIES = ("AVATARS", "AVATAR_", "AVATAR ", "FORMAT_", "REBOOT", "TOKEN_", "WIFI_", "ft: (line ignored")
 # lines that mean the Tab5 is (re)booting
 BOOT_MARKS = ("ESP-ROM:", "rst:", "boot:", "heap[setup", "avatar:", "sd:")
 
@@ -97,7 +99,8 @@ def main():
             if s.startswith(REPLIES):  # skip interleaved player telemetry
                 print(s)
                 got = True
-                if "ERR" in s or s.startswith(("AVATARS ", "REBOOT")) or "next boot" in s:
+                if ("ERR" in s or s.startswith(("AVATARS ", "REBOOT", "TOKEN_OK", "WIFI_OK"))
+                        or "next boot" in s):
                     break
                 if s.startswith(("AVATAR_OK", "FORMAT_OK")) and "norestart" not in line:
                     break  # the device reboots now

@@ -55,6 +55,13 @@ extern "C" esp_err_t esp_cache_get_alignment(uint32_t heap_caps, size_t *out_ali
 #include "audio_opus.h"
 #include "avatar.h"   // S122: data-file FSM (avatar.json v1.0.0)
 #include "perf_bench.h"  // RFAV_TELEMETRY (1 Hz line) / RFAV_BENCH (benchmark mode, compiled out by default)
+// RFAV_PF_TRACE (default 0): per-frame prefetch trace — "pfs" for the first
+// 100 frames of every clip and the 50 ms "hof" credit waits (~24 lines/s).
+// Off, only real stalls print (SD read > 80 ms, deferral > 800 ms, handoff
+// wait >= 800 ms). Turn on with -DRFAV_PF_TRACE=1 when chasing the ring.
+#ifndef RFAV_PF_TRACE
+#define RFAV_PF_TRACE 0
+#endif
 #include "file_transfer.h"  // S133: Windows -> SD upload (serial; rx task on core 1)
 #include "wifi_sd.h"        // S133: WiFi via on-board ESP32-C6 (esp_hosted SDIO)
 #include <sys/stat.h>
@@ -707,8 +714,8 @@ static void pfHandTask(void *) {
       // starvation signal.
       const uint32_t pf_tk_us =
           (h_t0 > src->rd_end) ? (h_t0 - src->rd_end) : 0;
-      // first-100-frame trace only with RFAV_TELEMETRY; STALLs always print
-      if ((RFAV_TELEMETRY && f_hand < 100) || src->rd_us > 80000 || pf_tk_us > 800000)
+      // first-100-frame trace only with RFAV_PF_TRACE; STALLs always print
+      if ((RFAV_PF_TRACE && f_hand < 100) || src->rd_us > 80000 || pf_tk_us > 800000)
         printf("pfs f=%d rd=%lu ho=%lu tk=%lu b=%u%s\n", f_hand % (int)rf.frame_count,  // S109: live per clip
                (unsigned long)(src->rd_us / 1000),
                (unsigned long)(pf_ho_us / 1000),
@@ -726,9 +733,9 @@ static void pfHandTask(void *) {
       else
         ho_wait_ms = 0;  // read still in flight for this buffer
       // Steady state (ring full) waits ~50 ms for every credit, so the 50 ms
-      // trace is per-frame chatter: RFAV_TELEMETRY only. Without it, report
+      // trace is per-frame chatter: RFAV_PF_TRACE only. Without it, report
       // only a real starve (>= 800 ms, the S107 STALL threshold).
-      constexpr uint32_t kHofMs = RFAV_TELEMETRY ? 50 : 800;
+      constexpr uint32_t kHofMs = RFAV_PF_TRACE ? 50 : 800;
       if (ho_wait_ms >= kHofMs && ((ho_wait_ms - kHofMs) % 250) == 0)
         printf("hof f=%d slot=%d wait=%lu ms — no credit (bank=%u)\n",
                f_hand % (int)rf.frame_count, slot, (unsigned long)ho_wait_ms,  // S109: live per clip
@@ -1452,6 +1459,18 @@ static bool renderV4(int i, const RfFrame &fi, const uint8_t *j_buf, uint32_t jp
     const uint32_t s_iv = micros();
     slotInvalidate(dst_rows, band_bytes);  // JDEC wrote PSRAM behind the cache
     g_last_iv_us = micros() - s_iv;
+  }
+  // The standing fb invalidate (rev3: S81/S101 FIX A): M2C the whole fb
+  // BEFORE the first CPU write, so no VALID-STALE L2 line (previous frame's
+  // composite, the chip, UI drawn by M5GFX's DMA fills) is merged into a
+  // partial-line write and written back over newer pixels. Rev4 first left
+  // this out ("fb is CPU-only"), but M5GFX also draws into fb (status chip,
+  // UI), so the rev3 invariant still holds. ~0.2 ms. (The right-hand UI
+  // flash itself was the present gate opening mid-copy — Panel_DSI.cpp.)
+  {
+    const uint32_t s_fiv = micros();
+    slotInvalidate(fb, kFbBytes);
+    g_last_iv_us += micros() - s_fiv;
   }
   const uint32_t s_c = micros();
   int rr = 0;
