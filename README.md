@@ -18,7 +18,7 @@ show — `intro`, `idle`, `speaking`, `happy`, `look_left`, `make_sandwich`,
 `heart`, … — and for each state the device plays:
 
 - a short looping **animation**: a flipbook of standalone JPEG frames (MJPEG,
-  no inter-frame prediction) in the `.rfav` container, with per-frame alpha;
+  no inter-frame prediction) in the `.rfv4` / `.rfav` containers, with per-frame alpha;
 - an optional **voice line**: raw G.711 μ-law audio (`.ulaw`, 8 kHz mono,
   1 byte/sample) on the shipping device — on this Tab5 POC the voice lines are
   **OggOpus** (`.34k.opus`, 34 kbps mono) files, decoded on-device with libopus
@@ -41,7 +41,7 @@ mask. Properties this buys:
   dropped, or re-seeked;
 - constant-size mask per frame → constant JPEG offset within each frame → the
   whole file is a run of `(mask + JPEG)` pairs ideal for **sequential SD
-  reads** (the container, RFAV-3, is built around exactly this);
+  reads** (the containers, RFAV-3 and RFAV-4, are built around exactly this);
 - trivial encoder (ffmpeg) and trivial decoder (one hardware call + a mask
   composite pass);
 - 12 fps × ~150 KB/frame ≈ 1.8 MB/s sustained SD traffic — comfortable for SD.
@@ -54,18 +54,46 @@ hundred KB) — irrelevant on an SD card, the point is the decode path.
 | | |
 |---|---|
 | Video | 720×1280 @ 12–13 fps, hardware JDEC into a 1.75 MB RGB565 draw buffer, ~19 MB PSRAM headroom, tear-free double-buffered present |
+| Containers | **RFAV-4** (cropped row band per frame: −21…29 % frame time, −41…56 % SD traffic vs rev3) and RFAV-3, one player, chosen per clip |
 | Alpha | 1-bit per-frame mask, composited over a per-avatar background layer |
 | Audio | per-clip OggOpus (34 kbps mono) → libopus → ES8388/I2S, 34 ms A/V offset, live volume + mute |
 | Avatars | per-model `avatar.json` FSM + director script; model swap / background override via one `/avatars/config.json` — no recompile |
 | WiFi | Tab5's on-board ESP32-C6 as remote engine (esp_hosted), NVS-stored credentials, live `SET_WIFI` over serial |
-| Tooling | WebM → RFAV-3 + OggOpus encoders, host → SD file upload over USB serial with FNV-1a-32 end-to-end integrity |
+| Tooling | WebM → RFAV-4 + OggOpus encoder, `avatar.json` generator + end-user avatar package, serial command tool (avatar switch, format, reboot, SD upload with FNV-1a-32 integrity), on-device benchmark build |
 
-## Container: RFAV-3
+## Containers: RFAV-4 and RFAV-3
 
-Spec: [`docs/rfav2_720p_spec_rev3.md`](docs/rfav2_720p_spec_rev3.md) ·
-Reader: [`src/rfav3.{h,cpp}`](src/rfav3.cpp) · (a forward-looking "cropped-band"
-RFAV-4 spec lives at [`docs/rfav4_720p_spec_rev4.md`](docs/rfav4_720p_spec_rev4.md)
-— draft, not implemented)
+One reader ([`src/rfav3.{h,cpp}`](src/rfav3.cpp) — the class name is historical)
+opens both versions by the header's version field; the player looks for
+`rfv4/<clip>.rfv4` first and falls back to `rfav/<clip>.rfav`, per clip.
+
+### RFAV-4 (`.rfv4`, current)
+
+Spec: [`docs/rfav4_720p_spec_rev4.md`](docs/rfav4_720p_spec_rev4.md). Each frame
+stores only its **opaque row band** — the rows between the first and last
+opaque pixel, snapped to 16 rows (the 4:2:0 JPEG MCU height) — so the JPEG, the
+mask, the SD read, the decode and the composite all shrink with the character's
+height. Rows the previous frame drew and this one doesn't are restored from the
+background; pixel-identical frames are stored as REPEAT (no data, no work) and
+fully transparent ones as blank.
+
+```
+[ 64 B header ][ N × 16 B frame table ][ pad to 512 ][ records, each 512 B-aligned ]
+
+entry  : u32 sector | u16 first_row | u16 row_count | u32 jpeg_len + flags (REPEAT) | u32 crc
+record : [ mask rows×90 B ][ pad 512 ][ JPEG 720×rows ][ pad 512 ]
+```
+
+Measured on the Tab5 against the same clips in RFAV-3 (3 runs per avatar,
+lossless conversion — identical pixels): frame time p95 **50.8 → 36.1 ms**
+(Elena) / **56.4 → 44.8 ms** (Neko), SD bytes per frame −56 % / −41 %, clip set
+on the card 298 → 133 MB / 386 → 228 MB, zero drops; clips whose frames are
+full-height cost the same as RFAV-3. Details:
+[`docs/rfav4_eval_results.md`](docs/rfav4_eval_results.md).
+
+### RFAV-3 (`.rfav`, legacy — still played)
+
+Spec: [`docs/rfav2_720p_spec_rev3.md`](docs/rfav2_720p_spec_rev3.md).
 
 ```
 [ 64 B header ][ N × 16 B frame table ][ (mask 115,200 B + JPEG) × N ]
@@ -76,7 +104,7 @@ entry  : u32 absolute mask offset | u32 jpeg_len | u32 reserved | u32 crc
 mask   : 1 bit/px, MSB-first, 90 B rows, 1=opaque   (4-bit is spec'd, unused in POC)
 ```
 
-**Audio is deliberately external** (spec §5): `<clip>.rfav` + a sibling audio
+**Audio is deliberately external** (spec §5): the clip + a sibling audio
 file, started together. On the POC the sibling is `<clip>.34k.opus`
 (OggOpus, 34 kbps mono) and it starts 34 ms after the clip's first presented
 frame — see the Audio section below.
@@ -84,7 +112,7 @@ frame — see the Audio section below.
 ## Player pipeline (`src/main.cpp`)
 
 Two-core FreeRTOS split with a 6-slot PSRAM prefetch ring (each slot =
-115,200 B mask + up to 128 KB JPEG, credit-gated by semaphores):
+up to 115,200 B mask + up to 128 KB JPEG, credit-gated by semaphores):
 
 1. **prefetch task (core 0)** reads `mask + JPEG` off the SD into free slots —
    batched: up to 4 physically contiguous frames in one seek + one SD
@@ -92,7 +120,8 @@ Two-core FreeRTOS split with a 6-slot PSRAM prefetch ring (each slot =
 2. **player task (core 1)**, once per frame period:
    - gate on the previous present's DMA2D completion,
    - take the ready slot,
-   - **P4 hardware JPEG decode** → RGB565 straight into the 1.75 MB draw buffer,
+   - **P4 hardware JPEG decode** → RGB565 into a scratch frame (RFAV-4: only the
+     band, at its row offset),
    - **1-bit mask composite**: transparent pixels restored from the background
      layer (the avatar's own background image, or a generated checkerboard —
      `scripts/make_background.py`);
@@ -159,10 +188,14 @@ transitions and script rows are data, events are the JSON strings.
 - Boot load order (first success wins): `config.json` "active" → candidate
   list (`elena`, `neko_voss`) → **built-in Elena** (`src/avatar_elena.h`) —
   the device never wedges.
+- `"format"` (optional): `auto` (default) / `rfv4` play `.rfv4` clips where
+  they exist; `rfav` forces RFAV-3 (A/B testing).
 - **Swap avatars:** edit `config.json` + reboot (delete the file to fall back
-  to the candidate list). **Add a new avatar:** drop
-  `/avatars/<name>/{avatar.json, rfav/, 34k_opus/}` + set
-  `"active":"<name>"` — no code change, no recompile.
+  to the candidate list), or over USB: `AVATAR <name>` ([Serial commands](#serial-commands)).
+  **Add a new avatar:** copy `/avatars/<name>/{avatar.json, rfv4/, 34k_opus/, <bg>.jpg}`
+  onto the card + set `"active":"<name>"` — no code change, no recompile.
+  [Making an avatar](#making-an-avatar) builds exactly that folder (and a zip
+  for end users).
 
 ## WiFi (on-board ESP32-C6, `src/wifi_sd.{h,cpp}`)
 
@@ -176,7 +209,7 @@ health checks, and internal-heap telemetry.
 `wifi_ssid` / `wifi_pass`):
 
 - **Live update (the permanent path):** `SET_WIFI <ssid> [<pass>]` over USB
-  serial — written to NVS, applied by the wifi task on its next retry (or
+  serial ([Serial commands](#serial-commands)) — written to NVS, applied by the wifi task on its next retry (or
   re-arms a waiting task); a bare `SET_WIFI` clears the credentials. No
   reboot, no SD. The passkey is never printed to the log.
 - **Interim provisioning:** an SD-root `/config.json` —
@@ -189,56 +222,131 @@ Today the WiFi link is used for provisioning and connectivity; the avatar
 event queue already defines the hook for posting the same event strings from
 an external (cloud) source once the link is stable.
 
-## Host → SD file transfer (`src/file_transfer.{h,cpp}`)
+## Serial commands
 
-A small line-protocol receiver over USB CDC (dedicated task on P4 core 1,
-below the audio tasks' priority) pushes files straight onto the SD card while
-the device runs — no card removal:
+The firmware listens for one-line commands on the same USB port as the log
+(115200 baud, `\n`-terminated; receiver task `ft_rx` on P4 core 1 —
+[`src/file_transfer.cpp`](src/file_transfer.cpp) +
+[`src/debug_cmds.cpp`](src/debug_cmds.cpp)). **Stop any serial monitor first —
+Windows gives the port to one program at a time.** Replies are interleaved
+with the normal log lines.
+
+| command | does | reply |
+|---|---|---|
+| `AVATARS` | list the avatars on the card (folders with an `avatar.json`) | `AVATARS active=<name> available=<a>,<b>,…` |
+| `AVATAR <name>` | write `/avatars/config.json` `"active"` (keeps `"bg"`/`"format"`), reboot | `AVATAR_OK <name> — … (was <old>)` · `AVATAR_ERR not_found …` |
+| `AVATAR <name> norestart` | same, takes effect on the next boot | `AVATAR <name> takes effect on the next boot` |
+| `FORMAT auto\|rfv4\|rfav` | write `"format"` to `config.json`, reboot | `FORMAT_OK <fmt> (was <old>)` |
+| `REBOOT` | restart the Tab5 | `REBOOT_OK` |
+| `SET_WIFI <ssid> [<pass>]` | store WiFi credentials in NVS (bare `SET_WIFI` clears) | `WIFI_OK …` / `WIFI_ERR <reason>` |
+| `UPLOAD <sd_path> <size>` | write a file to the SD card (protocol below) | `READY` … `OK <bytes> fnv=<HEX>` / `ERR <reason>` |
+
+Unknown short lines are echoed as `ft: (line ignored: …)`.
+
+**Sending one command** — [`scripts/tab5_cmd.py`](scripts/tab5_cmd.py)
+(`pip install pyserial`) opens the port without toggling DTR/RTS (no reset), sends
+the line and prints the reply:
+
+```powershell
+python scripts/tab5_cmd.py --port COM8 AVATARS
+python scripts/tab5_cmd.py --port COM8 AVATAR elena
+python scripts/tab5_cmd.py --port COM8 FORMAT rfav
+```
+
+Or interactively: `python -m serial.tools.miniterm COM8 115200 --dtr 0 --rts 0`
+(type blind and press Enter — input isn't echoed; Ctrl+] quits).
+
+### File upload (`UPLOAD`)
+
+Pushes files straight onto the SD card while the device runs — no card removal:
 
 ```
 UPLOAD <sd_path> <byte_size>\n  →  READY\n  →  <raw bytes, exact size>
                                  →  OK <bytes> fnv=<HEX>\n    (or ERR <reason>\n — partial file removed)
-
-SET_WIFI <ssid> [<pass>]\n      →  WIFI_OK ...\n
 ```
 
 Integrity: **FNV-1a-32** (offset `0x811C9DC5`, prime `0x01000193`) is computed
 on the device over the streamed bytes and on the host over the file; the
 transfer only counts as good when they match. Parent directories are created
 on demand; `<sd_path>` is 1:1 with the app's own paths (e.g.
-`/avatars/neko_voss/rfav/intro.rfav`).
-
-Host sender: [`scripts/upload_flash.py`](scripts/upload_flash.py) (Python,
-`pip install pyserial`):
+`/avatars/neko_voss/rfv4/intro.rfv4`).
 
 ```powershell
 python scripts/upload_flash.py --port COM8 --src .\bg.jpg --dst /avatars/bg.jpg
 ```
 
-Stop the serial monitor first — the port is shared.
+Fine for single files; a whole avatar (130–230 MB) is about an hour over the
+link — copy those with the card in a PC reader.
 
-## Encode pipeline (`scripts/`)
+## Making an avatar
 
-Source material is a **VP8 + alpha WebM** (the 90° rotation to portrait is
-baked in at encode time, so the device writes decoded frames straight into the
-portrait draw buffer):
-
-```
-input.webm --ffmpeg 12 fps + transpose=1 (rgba)-->
-   color:  baseline JPEG, yuvj420p, -q:v 8
-   alpha:  geq threshold 128 → 1-bit mask (115,200 B)
---> packed RFAV-3
-```
+Source material: one **transparent WebM** (VP8/VP9 + alpha, 1280×720
+landscape) per animation state, named `<avatar>_<state>.webm` or
+`<avatar>__copy__<state>.webm` — the avatar prefix is stripped, every output
+file is named by state only. Required states: **`intro`**, **`idle`**,
+**`outro`**; `speaking` / `thinking` and `look_<dir>_in` + `look_<dir>` +
+`look_<dir>_out` trios get special roles; everything else becomes a one-shot
+(name **≤ 14 characters** — firmware limit, see the spec).
 
 ```powershell
-python scripts/webm_to_rfav_portrait.py input.webm out.rfav [--fps 12] [--q 8] [--rotate cw|ccw|none] [--no-loop]
-python scripts/webm_to_opus_mono.py input.webm out    # → .34k.opus (+ .48k.opus A/B set)
+# 1. encode: rfv4/<state>.rfv4 + 34k_opus/<state>.34k.opus next to the webms (or -o <folder>)
+python scripts/webm_to_rfv4.py assets\aria
+
+# 2. avatar.json (generated from the clip names) + background + end-user zip
+python scripts/avatar_json.py assets\aria --bg aria_bg.jpg --package dist\
 ```
 
-`scripts/probe_bg.py` / `probe_gun.py` verify encoded files (header, frame
-table, JPEG scan); `scripts/make_background.py` generates the 720×1280
-checkerboard background. Requires `ffmpeg`/`ffprobe` on PATH (or
-`C:\ffmpeg\ffmpeg.exe`, which the scripts prefer if present).
+- [`scripts/webm_to_rfv4.py`](scripts/webm_to_rfv4.py) — decodes each WebM with
+  alpha at 12 fps, rotated to portrait (`--rotate cw`), encodes the JPEGs exactly
+  as the RFAV-3 encoder does (`-q:v 8`, yuvj420p), then crops each frame to its
+  band **losslessly in the DCT domain**; every file is checked against the RFAV-4
+  spec. Also the 34 kbps mono Opus (`--opus 34,48` adds the 48k set, `--opus none`
+  skips audio). Options: `--ffmpeg <path>`, `--strip-prefix`, `--skip-existing`,
+  `--no-video`. Needs `ffmpeg` (libvpx, libopus) and `pip install jpeglib numpy`.
+- [`scripts/avatar_json.py`](scripts/avatar_json.py) — no `avatar.json` yet:
+  generates the state machine + a director script that plays every state once
+  (`--order` for the one-shot order). Existing file: keeps your hand-authored
+  machine and script, refreshes only each state's `frames` / `duration_ms` /
+  `audio`. Validates against every rule and limit the firmware loader enforces
+  (`--check` = validate only); converts the background to a 720×1280 or 1280×720
+  baseline JPEG if needed.
+- `--package <dir>` writes `<name>_avatar.zip` = an `avatars/` folder (the avatar
+  + an `avatars/config.json` that makes it active; `--no-activate` omits that)
+  and a `README.txt`. **End-user install:** copy the zip's `avatars` folder to the
+  microSD card's root and power-cycle the Tab5.
+
+Full rules (naming, limits, the generated state machine, the package layout):
+[`docs/avatar_json_spec.md`](docs/avatar_json_spec.md#building-a-new-avatar).
+
+Other encoders: [`scripts/rfav3_to_rfv4.py`](scripts/rfav3_to_rfv4.py) converts
+existing `.rfav` clips losslessly; `scripts/webm_to_rfav_portrait.py` /
+`webm_to_opus_mono.py` are the RFAV-3-era encoders (legacy);
+[`scripts/rfv4_check.py`](scripts/rfv4_check.py) validates `.rfv4` files.
+`scripts/make_background.py` generates the 720×1280 checkerboard background.
+
+## Benchmarking
+
+A separate build env measures the player on the device; the normal build
+(`pio run`, default env `esp32p4_pioarduino`) contains none of it.
+
+```powershell
+pio run -e bench -t upload --upload-port COM8              # flashes the bench build
+pio device monitor --port COM8 --filter log2file            # logs to platformio-device-monitor-*.log; ~30 min per avatar
+python scripts/bench_report.py <log>                        # per-clip summary (--csv out.csv)
+python scripts/bench_report.py --compare <before.log> <after.log>
+pio run -t upload --upload-port COM8                        # put the normal build back afterwards
+```
+
+The bench build turns the director off, plays every state's clip 3 passes
+(`RFAV_BENCH_PASSES`) for 3 runs, prints one `BENCH …` line per clip (frame
+time and every stage: SD wait, decode, invalidate, composite, flush, present,
+SD bytes, prefetch read time), then writes `config.json` for the next avatar
+on the card and reboots — it walks all avatars unattended and ends with `BENCH
+ALL DONE`, restoring the first avatar. Instrumentation lives behind
+`RFAV_BENCH` / `RFAV_TELEMETRY` ([`src/perf_bench.h`](src/perf_bench.h)): a
+product build can also set `-DRFAV_TELEMETRY=0` to drop the 1 Hz log lines.
+Baseline + results: [`docs/rfav4_eval_baseline.md`](docs/rfav4_eval_baseline.md),
+[`docs/rfav4_eval_results.md`](docs/rfav4_eval_results.md).
 
 ## Repository layout
 
@@ -246,32 +354,40 @@ checkerboard background. Requires `ffmpeg`/`ffprobe` on PATH (or
 rfab/
 ├── README.md                  ← you are here
 ├── .gitattributes  .gitignore
-├── platformio.ini             pioarduino 54.03.21, esp32-p4-evboard, 3 MB app slot, WiFi pool trims
+├── platformio.ini             pioarduino 55.03.311, esp32-p4-evboard, 3 MB app slot, WiFi pool trims; env bench
 ├── app3M_fat9M_16MB.csv       16 MB partition table (dual 3 MB app + 9.9 MB FAT)
 ├── idf_component.yml          pins espressif/esp_hosted ==2.13.1
 ├── lib/opus/                  vendored libopus v1.4 (decode-only)
 ├── sd_stage/                  ← reference SD card content (~685 MB, Git LFS) — copy to the microSD
 ├── src/                       firmware (PlatformIO src dir)
 │   ├── main.cpp               player (pipeline, prefetch ring, cache discipline, UI, telemetry)
-│   ├── rfav3.h / rfav3.cpp    RFAV-3 container reader (combined + batched SD reads)
+│   ├── rfav3.h / rfav3.cpp    RFAV-4 + RFAV-3 container reader (combined + batched SD reads)
 │   ├── avatar.h / avatar.cpp  data-driven avatars (avatar.json FSM + director, config.json)
+│   ├── debug_cmds.h / .cpp    serial AVATARS / AVATAR / FORMAT / REBOOT
+│   ├── perf_bench.h  bench.cpp  RFAV_BENCH / RFAV_TELEMETRY instrumentation (bench env)
 │   ├── avatar_elena.h         built-in Elena fallback avatar
 │   ├── audio_opus.h / .cpp    Opus audio engine (OggOpus → libopus → ES8388/I2S)
 │   ├── wifi_sd.h / .cpp       C6 WiFi (esp_hosted), NVS credentials, /config.json provisioning
-│   ├── file_transfer.h / .cpp serial UPLOAD / SET_WIFI receiver
+│   ├── file_transfer.h / .cpp serial line receiver: UPLOAD / SET_WIFI (+ debug_cmds dispatch)
 │   └── reality_fabricator_portrait_bg.jpg   fallback background (91 KB)
 ├── scripts/                   host-side Python
-│   ├── webm_to_rfav_portrait.py    ← THE encoder: VP8+alpha webm → packed RFAV-3 (portrait)
-│   ├── webm_to_opus_mono.py        webm audio → mono OggOpus .34k.opus
-│   ├── upload_flash.py             host sender for the SD upload protocol (pyserial)
+│   ├── webm_to_rfv4.py        ← THE encoder: VP8+alpha webms → RFAV-4 clips + 34k Opus
+│   ├── avatar_json.py         ← avatar.json generate / refresh / validate + end-user package zip
+│   ├── tab5_cmd.py            send one serial command (AVATAR, FORMAT, REBOOT, …)
+│   ├── upload_flash.py        host sender for the SD upload protocol (pyserial)
+│   ├── rfav3_to_rfv4.py  rfv4_check.py   lossless rev3→rev4 converter, RFAV-4 validator
+│   ├── bench_report.py        BENCH log summary / CSV / --compare
+│   ├── pio_patch_m5gfx.py     pre-build hook: runs patch_m5gfx.py for every env
+│   ├── webm_to_rfav_portrait.py  webm_to_opus_mono.py   RFAV-3-era encoders (legacy)
 │   ├── patch_m5gfx.py         sync patched M5GFX Panel_DSI into .pio/libdeps (idempotent)
 │   ├── m5gfx_patched/         exact Panel_DSI.{cpp,hpp} the firmware was built from
 │   ├── make_background.py     generate the 720×1280 checkerboard background.jpg
 │   └── probe_bg.py  probe_gun.py   encoded-file verifiers
 └── docs/
-    ├── rfav2_720p_spec_rev3.md    ← current RFAV-3 spec
-    ├── rfav4_720p_spec_rev4.md    ← RFAV-4 (cropped-band) spec — draft, not implemented
-    ├── avatar_json_spec.md        ← avatar.json / config.json schema
+    ├── rfav4_720p_spec_rev4.md    ← RFAV-4 (cropped-band) spec — implemented
+    ├── rfav2_720p_spec_rev3.md    RFAV-3 spec (legacy, still played)
+    ├── avatar_json_spec.md        ← avatar.json / config.json schema + building/packaging avatars
+    ├── rfav4_eval_baseline.md  rfav4_eval_results.md  bench/   rev3 vs rev4 measurements
     └── Tab5/                      earlier spec revisions + probes (history)
 ```
 
@@ -289,8 +405,8 @@ Prereqs:
   [SD card](#sd-card-requirements-and-layout)) carrying the reference layout
 - [PlatformIO Core](https://platformio.org/install/cli) (`pio`)
 - [Git LFS](https://git-lfs.com) (the `sd_stage/` reference content is LFS-tracked)
-- Python 3 + `pip install pyserial` (host tooling: uploader, encoders)
-- `ffmpeg` / `ffprobe` (only if you author new clips)
+- Python 3 + `pip install pyserial` (host tooling: serial commands, uploader)
+- `ffmpeg` / `ffprobe` + `pip install jpeglib numpy` (only if you author new clips)
 
 ```powershell
 git clone <this repo> && cd <this repo>
@@ -313,23 +429,25 @@ Notes:
   `build_flags` pointing at `<clone>\rfab\lib\opus\src\include`). After cloning
   elsewhere, edit that line to your checkout's path — or make it portable:
   `-I${PROJECT_DIR}/lib/opus/src/include`.
-- The **first** `pio run` before patching M5GFX will fail to link
-  (`rfab_poc_*` undefined) — that's the expected signal to run the patch
-  script, then `pio run -t clean && pio run`.
-- If PlatformIO ever re-fetches M5GFX (lib re-resolution), re-run
-  `scripts/patch_m5gfx.py` + clean rebuild.
+- M5GFX is patched automatically before every build by the
+  `scripts/pio_patch_m5gfx.py` pre-build hook (every env has its own libdeps
+  copy). M5Unified and M5GFX are pinned to the commits the patch was made
+  against — newer M5GFX (0.3.x) adds files the patch doesn't cover and fails to
+  link. Running `scripts/patch_m5gfx.py` by hand still works.
 - **First build is slow (10–30 min):** the `custom_sdkconfig` block (trimmed
   WiFi buffer pools — the always-on C6 WiFi stack would otherwise claim the
   internal SRAM the SD driver needs) forces a one-time recompile of the IDF +
   Arduino core from source.
-- The build pins **pioarduino 54.03.21** (`platformio.ini`) and
+- The build pins **pioarduino 55.03.311** (`platformio.ini`) and
   **esp_hosted ==2.13.1** (`idf_component.yml`, with
   `IDF_COMPONENT_OVERWRITE_MANAGED_COMPONENTS = 0`). Bumping either re-resolves
   the C6 host stack — re-verify WiFi bring-up before adopting.
-- Flashing and the serial console share the Tab5's single USB port. Stop the
-  monitor before uploading; after a successful upload (`Hash of data
-  verified`), power-cycle the Tab5 (the DTR/RTS reset toggle is a no-op on
-  this board).
+- Flashing, the serial console and [serial commands](#serial-commands) share
+  the Tab5's single USB port — one program at a time; stop the monitor before
+  uploading. The upload's RTS reset usually restarts the board; if it doesn't
+  (older notes saw it as a no-op), power-cycle the Tab5. Opening the port with
+  DTR/RTS toggling can also reset it — `tab5_cmd.py` and the miniterm line
+  above keep both low.
 
 ### SD card requirements and layout
 
@@ -351,18 +469,23 @@ Content is per-model, so multiple avatars coexist on one card:
 ```
 /config.json                              OPTIONAL, interim: {"wifi_ssid":"...","wifi_pass":"..."}
                                           (read once at boot when NVS is empty → copied to NVS)
-/avatars/config.json                      OPTIONAL (≤512 B): {"version":"1.0.0","active":"<model>","bg":"<file>.jpg"}
-/avatars/<bg>.jpg                         avatar backgrounds live at the avatars/ root (720×1280)
+/avatars/config.json                      OPTIONAL (≤512 B): {"version":"1.0.0","active":"<model>","bg":"<file>.jpg","format":"auto"}
+/avatars/<bg>.jpg                         backgrounds at the avatars/ root (720×1280 or 1280×720 baseline JPEG) …
+/avatars/<model>/<bg>.jpg                 … or inside the model's folder (what avatar packages use)
 /avatars/<model>/avatar.json              the model's FSM + director (docs/avatar_json_spec.md)
-/avatars/<model>/rfav/<clip>.rfav         clips (RFAV-3, 720×1280, 12 fps, 1-bit mask)
-/avatars/<model>/34k_opus/<stem>.34k.opus voice lines (OggOpus 34 kbps mono; missing = silent)
+/avatars/<model>/rfv4/<clip>.rfv4         clips, RFAV-4 (preferred when present)
+/avatars/<model>/rfav/<clip>.rfav         clips, RFAV-3 (720×1280, 12 fps, 1-bit mask; fallback)
+/avatars/<model>/34k_opus/<clip>.34k.opus voice lines (OggOpus 34 kbps mono; missing = silent)
 ```
 
 The reference card ships with two avatars — `elena` (20 clips, 9 voice lines)
 and `neko_voss` (20 clips, 6 voice lines) — plus each one's background
 (`reality_fabricator_portrait_bg90.jpg` / `cyber_neon_bg90.jpg`). Which avatar
 plays — and which clips and voice lines it uses — is decided entirely by these
-data files: `config.json` picks the model, `avatar.json` drives the rest.
+data files: `config.json` picks the model, `avatar.json` drives the rest. The
+boot log lists every clip it found (`avatar: clips — N rfv4, N rfav, N missing`).
+The `.rfv4` sets live in `assets/rfv4/<model>/` (local, not in `sd_stage/` yet) —
+copy them to `/avatars/<model>/rfv4/`.
 
 ## Controls & telemetry
 
@@ -371,8 +494,9 @@ data files: `config.json` picks the model, `avatar.json` drives the rest.
 - **On-screen chip:** clip name, frame index, real fps, frame time vs the
   83 ms budget
 - **Serial:** 1 Hz telemetry lines on the 115200-baud USB CDC port (player
-  `pfs`, prefetch `hof`, audio `au`, transfer `ft`); the boot banner reports
-  the active avatar, background, PSRAM free, and audio state
+  `rfav3: f=…`, audio `au`, transfer `ft`; build with `-DRFAV_TELEMETRY=0` to
+  silence them); the boot banner reports the active avatar, its clips,
+  background, PSRAM free, and audio state. Commands: [Serial commands](#serial-commands).
 
 ## Status & known issues
 
@@ -384,9 +508,15 @@ data files: `config.json` picks the model, `avatar.json` drives the rest.
 - **WiFi (in progress):** credential provisioning (NVS + serial `SET_WIFI` +
   SD bootstrap) and the retry/health-check task are in place; a stable STA
   connect through the C6 is still being chased.
-- **RFAV-4** (cropped-band container) is a written spec
-  ([`docs/rfav4_720p_spec_rev4.md`](docs/rfav4_720p_spec_rev4.md)) but not
-  implemented; everything on the card today is RFAV-3.
+- **RFAV-4 (implemented, benchmarked):** played whenever a `.rfv4` exists;
+  21–29 % lower frame time at p95, 41–56 % less SD traffic, zero drops across
+  6 benchmark runs ([results](docs/rfav4_eval_results.md)). Still to do: a
+  visual check of band edges on the panel.
+- **Serial input (fixed 2026-12-02):** commands sent to the Tab5 had never
+  arrived — `Serial` (the USB Serial/JTAG port) was never started, so nothing
+  drained its receive side, and the line reader also dropped each line's
+  first character. Both are fixed in `src/file_transfer.cpp`; `AVATAR` is
+  verified, `UPLOAD` / `SET_WIFI` are expected to work but not yet re-tested.
 
 ## Reference: the shipping companion (reverse-engineered)
 

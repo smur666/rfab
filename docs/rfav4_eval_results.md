@@ -31,9 +31,9 @@ Reproduce: `python scripts/bench_report.py --compare <rev3 logs> <rev4 logs>`.
   except the two full-height ones improves by 10–37%, far outside the noise.
 - SD traffic per frame: −56% / −41%; prefetch read time −44% / −31%. Clip set on the card: 298 → 133 MB
   (elena), 386 → 228 MB (neko).
-- Zero sync errors, zero misses. Neko `intro`/`outro` blank frames (`rep` = 252 over 3 runs) rendered as
-  restore-only frames. No clip in either set has REPEAT frames, so the REPEAT path has only been
-  exercised in a host test, not on the device.
+- Zero sync errors, zero misses. Neko's `rep` = 252 over 3 runs = 27 blank frames per pass
+  (`intro` 4, `outro` 23, rendered as restore-only frames) plus Neko `shy`'s single REPEAT frame,
+  re-presented with no work 9 times (3 runs x 3 passes) without a single "REPEAT ... drop".
 
 ## Where the time went
 
@@ -128,5 +128,7 @@ for), card space by 41–55%, and frame time by 21–29% at p95. It has no regre
 zero drops, and needs one reader for both formats. Open items before shipping:
 1. A visual check on the panel: band edges, clip switches between tall and short bands, and the status chip
    over restored rows. The bench only sees timings and sync errors.
-2. An encoder for new content (`webm_to_rfav_v4_portrait.py`). The lossless converter covers today's clips.
-3. A device test of the REPEAT path with a clip that has static frames.
+2. ~~An encoder for new content~~ — `scripts/webm_to_rfv4.py` (+ `scripts/avatar_json.py` for avatar.json
+   and the end-user package; see `docs/avatar_json_spec.md`).
+3. ~~A device test of the REPEAT path~~ — done after all: Neko `shy` has one REPEAT frame and it
+   played 9 times in the bench with no drop (corrected 2026-12-02; the first write-up missed it).
